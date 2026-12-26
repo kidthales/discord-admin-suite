@@ -455,10 +455,10 @@ struct BucketState {
     in_flight: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SlotReservation {
     reserved_bucket: bool,
-    tracked_in_flight: bool,
+    reserved_bucket_id: Option<BucketId>,
 }
 
 /// Bounded fallback cooldown used when Discord returns `x-ratelimit-remaining: 0`
@@ -950,20 +950,15 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
     }
 
     fn release_unused_bucket_slot(&self, bucket_key: &GovernedKey, reservation: SlotReservation) {
+        let Some(reserved_id) = reservation.reserved_bucket_id else {
+            return;
+        };
         if let Ok(mut guard) = self.state.lock() {
-            let bucket_id = resolve_bucket_id(&guard.route_hashes, bucket_key);
-            if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
-                if reservation.tracked_in_flight {
-                    bucket.in_flight = bucket.in_flight.saturating_sub(1);
-                }
+            let target_id = resolve_reserved_bucket_id(&guard, bucket_key, &reserved_id);
+            if let Some(bucket) = guard.buckets.get_mut(&target_id) {
+                bucket.in_flight = bucket.in_flight.saturating_sub(1);
                 if reservation.reserved_bucket {
-                    if let Some(rem) = bucket.remaining {
-                        let restored = rem.saturating_add(1);
-                        bucket.remaining = Some(match bucket.limit {
-                            Some(limit) => restored.min(limit),
-                            None => restored,
-                        });
-                    }
+                    restore_unconfirmed_remaining(bucket);
                 }
             }
         }
@@ -1036,10 +1031,10 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
 
                 if wait_needed.is_zero() {
                     let mut reserved_bucket = false;
-                    let mut tracked_in_flight = false;
+                    let mut reserved_bucket_id = None;
                     if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
                         bucket.in_flight = bucket.in_flight.saturating_add(1);
-                        tracked_in_flight = true;
+                        reserved_bucket_id = Some(bucket_id);
                         if let Some(rem) = bucket.remaining {
                             if rem > 0 {
                                 bucket.remaining = Some(rem - 1);
@@ -1054,7 +1049,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                     global.recent_requests.push_back(now);
                     return Ok(SlotReservation {
                         reserved_bucket,
-                        tracked_in_flight,
+                        reserved_bucket_id,
                     });
                 }
                 wait_needed
@@ -1075,6 +1070,18 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             .state
             .lock()
             .map_err(|_| ClientError::StateLockPoisoned)?;
+
+        // Release `in_flight` on the exact bucket that accepted the reservation before any
+        // `X-RateLimit-Bucket` hash rotation updates `route_hashes`.
+        let effective_reserved_id = reservation
+            .reserved_bucket_id
+            .as_ref()
+            .map(|reserved_id| resolve_reserved_bucket_id(&guard, bucket_key, reserved_id));
+        if let Some(ref target_id) = effective_reserved_id {
+            if let Some(bucket) = guard.buckets.get_mut(target_id) {
+                bucket.in_flight = bucket.in_flight.saturating_sub(1);
+            }
+        }
 
         // Coalesce bucket state if Discord provides an opaque X-RateLimit-Bucket hash.
         if let Some(hash) = response
@@ -1103,9 +1110,22 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         }
 
         let bucket_id = resolve_bucket_id(&guard.route_hashes, bucket_key);
-        if reservation.tracked_in_flight {
-            if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
-                bucket.in_flight = bucket.in_flight.saturating_sub(1);
+        let reserved_still_at = effective_reserved_id.as_ref().map(|id| {
+            if guard.buckets.contains_key(id) {
+                id.clone()
+            } else {
+                bucket_id.clone()
+            }
+        });
+        let rotated_away_from_reserved =
+            reserved_still_at.as_ref().is_some_and(|id| id != &bucket_id);
+        if reservation.reserved_bucket && rotated_away_from_reserved {
+            if let Some(ref prev_id) = reserved_still_at {
+                if let Some(bucket) = guard.buckets.get_mut(prev_id) {
+                    if bucket.reset_at.is_none() {
+                        restore_unconfirmed_remaining(bucket);
+                    }
+                }
             }
         }
 
@@ -1122,14 +1142,12 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             }
             if let Some(r) = remaining {
                 bucket.remaining = Some(r);
-            } else if reservation.reserved_bucket && bucket.reset_at.is_none() && reset_after_ms.is_none() {
-                if let Some(rem) = bucket.remaining {
-                    let restored = rem.saturating_add(1);
-                    bucket.remaining = Some(match bucket.limit {
-                        Some(l) => restored.min(l),
-                        None => restored,
-                    });
-                }
+            } else if reservation.reserved_bucket
+                && !rotated_away_from_reserved
+                && bucket.reset_at.is_none()
+                && reset_after_ms.is_none()
+            {
+                restore_unconfirmed_remaining(bucket);
             }
             if let Some(ms) = reset_after_ms {
                 bucket.reset_at = now.checked_add(Duration::from_millis(ms));
@@ -1138,18 +1156,12 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             {
                 bucket.reset_at = now.checked_add(Duration::from_millis(FALLBACK_RESET_AFTER_MS));
             }
-        } else if reservation.reserved_bucket {
+        } else if reservation.reserved_bucket && !rotated_away_from_reserved {
             // Headerless response (e.g. Cloudflare 502/503/504 or edge 401/404): restore the
             // unconfirmed optimistic reservation so remaining never stays pinned at 0 without a reset_at.
             if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
                 if bucket.reset_at.is_none() {
-                    if let Some(rem) = bucket.remaining {
-                        let restored = rem.saturating_add(1);
-                        bucket.remaining = Some(match bucket.limit {
-                            Some(l) => restored.min(l),
-                            None => restored,
-                        });
-                    }
+                    restore_unconfirmed_remaining(bucket);
                 }
             }
         }
@@ -1213,6 +1225,32 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         };
 
         Ok((retry_delay, breaker_err))
+    }
+}
+
+fn resolve_reserved_bucket_id(
+    guard: &GovernorState,
+    bucket_key: &GovernedKey,
+    reserved_id: &BucketId,
+) -> BucketId {
+    if guard.buckets.contains_key(reserved_id) {
+        reserved_id.clone()
+    } else if matches!(reserved_id, BucketId::Route(_)) {
+        // A concurrent response coalesced `BucketId::Route` into `BucketId::Hash`
+        // and transferred our `in_flight` count into the hash bucket.
+        resolve_bucket_id(&guard.route_hashes, bucket_key)
+    } else {
+        reserved_id.clone()
+    }
+}
+
+fn restore_unconfirmed_remaining(bucket: &mut BucketState) {
+    if let Some(rem) = bucket.remaining {
+        let restored = rem.saturating_add(1);
+        bucket.remaining = Some(match bucket.limit {
+            Some(limit) => restored.min(limit),
+            None => restored,
+        });
     }
 }
 
@@ -2163,6 +2201,79 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 1);
         assert_eq!(client.snapshot().map_err(|e| e.to_string())?.tracked_buckets, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_bucket_hash_rotation_releases_previous_in_flight_for_pruning() -> Result<(), String>
+    {
+        let sf = |raw: &str| Snowflake::parse(raw).map_err(|e| e.to_string());
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        // Request 1 seeds hash `h1` with a short reset window.
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-bucket", "h1"),
+                ("x-ratelimit-limit", "5"),
+                ("x-ratelimit-remaining", "4"),
+                ("x-ratelimit-reset-after", "0.5"),
+            ],
+            "{}",
+        );
+        // Request 2 reserves a slot on `Hash(h1)` (incrementing `h1.in_flight`), but Discord
+        // rotates the route's opaque bucket hash mid-flight to `h2`.
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-bucket", "h2"),
+                ("x-ratelimit-limit", "5"),
+                ("x-ratelimit-remaining", "4"),
+                ("x-ratelimit-reset-after", "10.0"),
+            ],
+            "{}",
+        );
+
+        let client = DiscordRestClient::new(transport, clock.clone(), GovernorConfig::default())
+            .map_err(|e| e.to_string())?;
+        let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let req = simple_request(
+            "GET /channels/{channel_id}/messages",
+            &format!("/channels/{CHAN_1}/messages"),
+            MajorParam::Channel(sf(CHAN_1)?),
+            Some(GUILD_A),
+            epoch,
+        )?;
+
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(
+            client.snapshot().map_err(|e| e.to_string())?.tracked_buckets,
+            2
+        );
+
+        // Advance past `h1`'s 650ms reset window while `h2` (10.15s) is still active.
+        // Because `h1.in_flight` was decremented to 0 despite the mid-flight rotation to `h2`,
+        // `prune_expired_buckets` must remove `h1` and keep only `h2`.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 1);
+        assert_eq!(
+            client.snapshot().map_err(|e| e.to_string())?.tracked_buckets,
+            1
+        );
         Ok(())
     }
 }
