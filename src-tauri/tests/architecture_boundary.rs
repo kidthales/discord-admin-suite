@@ -80,10 +80,12 @@ fn try_consume_char_literal(chars: &[char], start: usize, out: &mut String) -> O
     }
     if chars[i] == '\\' {
         i += 1;
-        if i >= chars.len() {
+        if i >= chars.len() || chars[i] == '\n' {
             return None;
         }
-        // Escape sequence such as '\'', '\\', '\n', '\x7f', '\u{1F600}'
+        // Consume the escaped character itself so '\'' does not terminate early.
+        i += 1;
+        // Remainder of escape sequence such as '\x7f' or '\u{1F600}'
         while i < chars.len() && chars[i] != '\'' && chars[i] != '\n' {
             i += 1;
         }
@@ -275,6 +277,13 @@ fn boundary_scanner_is_not_blinded_by_string_or_char_literals() {
         use tauri::AppHandle;
     "#;
     assert!(find_violations(with_char_and_lifetime).contains(&"tauri import"));
+
+    let with_escaped_single_quote = r#"
+        const QUOTES: [char; 2] = ['\'','"'];
+        const GLOB: &str = "image/*";
+        use tauri::AppHandle;
+    "#;
+    assert!(find_violations(with_escaped_single_quote).contains(&"tauri import"));
 }
 
 #[test]
