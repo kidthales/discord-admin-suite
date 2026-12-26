@@ -8,9 +8,7 @@
 //! - `keep_recent_n` protects the `N` newest messages (largest numeric Snowflake IDs) before
 //!   applying downstream predicates.
 
-use crate::discord_core::snowflake::{
-    snowflake_to_timestamp_ms, SnowflakeError, FOURTEEN_DAYS_MS,
-};
+use crate::discord_core::snowflake::{snowflake_to_timestamp_ms, SnowflakeError, FOURTEEN_DAYS_MS};
 use crate::discord_core::snowflake::{DiscordAttachment, DiscordMessage};
 use crate::discord_core::vault_registry::{Snowflake, VaultError};
 use regex::{Regex, RegexBuilder};
@@ -57,10 +55,10 @@ pub enum DatePreset {
 pub struct DateRangeFilter {
     #[serde(default)]
     pub preset: DatePreset,
-    /// Inclusive lower bound (UTC Unix ms). Used when `preset == Custom` or as an explicit override.
+    /// Inclusive lower bound (UTC Unix ms). Used when `preset == Custom`.
     #[serde(default)]
     pub after_unix_ms: Option<u64>,
-    /// Inclusive upper bound (UTC Unix ms). Used when `preset == Custom` or as an explicit override.
+    /// Inclusive upper bound (UTC Unix ms). Used when `preset == Custom`.
     #[serde(default)]
     pub before_unix_ms: Option<u64>,
 }
@@ -72,13 +70,9 @@ impl DateRangeFilter {
             DatePreset::All => (None, None),
             DatePreset::Last24Hours => (Some(now_ms.saturating_sub(ONE_DAY_MS)), Some(now_ms)),
             DatePreset::Last7Days => (Some(now_ms.saturating_sub(SEVEN_DAYS_MS)), Some(now_ms)),
-            DatePreset::Last14Days => {
-                (Some(now_ms.saturating_sub(FOURTEEN_DAYS_MS)), Some(now_ms))
-            }
+            DatePreset::Last14Days => (Some(now_ms.saturating_sub(FOURTEEN_DAYS_MS)), Some(now_ms)),
             DatePreset::Last30Days => (Some(now_ms.saturating_sub(THIRTY_DAYS_MS)), Some(now_ms)),
-            DatePreset::OlderThan14Days => {
-                (None, Some(now_ms.saturating_sub(FOURTEEN_DAYS_MS)))
-            }
+            DatePreset::OlderThan14Days => (None, Some(now_ms.saturating_sub(FOURTEEN_DAYS_MS))),
             DatePreset::OlderThan30Days => (None, Some(now_ms.saturating_sub(THIRTY_DAYS_MS))),
             DatePreset::Custom => (self.after_unix_ms, self.before_unix_ms),
         };
@@ -167,7 +161,16 @@ impl MediaChip {
             Some(ext) => match self {
                 Self::Image => matches!(
                     ext,
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "avif" | "heic" | "tiff"
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "gif"
+                        | "webp"
+                        | "bmp"
+                        | "svg"
+                        | "avif"
+                        | "heic"
+                        | "tiff"
                 ),
                 Self::Video => matches!(
                     ext,
@@ -179,11 +182,25 @@ impl MediaChip {
                 ),
                 Self::Document => matches!(
                     ext,
-                    "pdf" | "txt" | "md" | "csv" | "json" | "doc" | "docx" | "xls" | "xlsx" | "ppt"
-                        | "pptx" | "rtf" | "odt"
+                    "pdf"
+                        | "txt"
+                        | "md"
+                        | "csv"
+                        | "json"
+                        | "doc"
+                        | "docx"
+                        | "xls"
+                        | "xlsx"
+                        | "ppt"
+                        | "pptx"
+                        | "rtf"
+                        | "odt"
                 ),
                 Self::Archive => {
-                    matches!(ext, "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz")
+                    matches!(
+                        ext,
+                        "zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "bz2" | "xz"
+                    )
                 }
             },
             None => false,
@@ -275,7 +292,9 @@ pub enum FilterError {
         reason: String,
     },
 
-    #[error("invalid date range: after_unix_ms ({after_unix_ms}) > before_unix_ms ({before_unix_ms})")]
+    #[error(
+        "invalid date range: after_unix_ms ({after_unix_ms}) > before_unix_ms ({before_unix_ms})"
+    )]
     InvalidDateRange {
         after_unix_ms: u64,
         before_unix_ms: u64,
@@ -491,9 +510,11 @@ impl CompiledFilter {
                 .media_chips
                 .iter()
                 .any(|chip| chip.matches(mime.as_deref(), ext.as_deref()));
-            let mime_ok = mime
-                .as_deref()
-                .is_some_and(|m| self.mime_prefixes.iter().any(|prefix| m.starts_with(prefix)));
+            let mime_ok = mime.as_deref().is_some_and(|m| {
+                self.mime_prefixes
+                    .iter()
+                    .any(|prefix| m.starts_with(prefix))
+            });
             let ext_ok = ext
                 .as_deref()
                 .is_some_and(|e| self.extensions.iter().any(|allowed| allowed == e));
@@ -601,7 +622,10 @@ impl CompiledFilter {
     }
 
     /// Sorts `messages` descending by numeric Snowflake ID, protects `keep_recent_n`, and filters the rest.
-    pub fn apply<'a>(&self, messages: &'a [DiscordMessage]) -> Result<FilterOutcome<'a>, FilterError> {
+    pub fn apply<'a>(
+        &self,
+        messages: &'a [DiscordMessage],
+    ) -> Result<FilterOutcome<'a>, FilterError> {
         let mut keyed: Vec<(u64, &'a DiscordMessage)> = Vec::with_capacity(messages.len());
         for msg in messages {
             keyed.push((msg.id.as_u64()?, msg));

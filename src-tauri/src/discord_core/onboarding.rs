@@ -114,7 +114,10 @@ pub fn validate_bot_token_shape(raw: &str) -> Result<(), TokenShapeError> {
 
     let segments: Vec<&str> = raw.split('.').collect();
     if segments.len() == 1 {
-        if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        if raw.len() == 32
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
             return Err(TokenShapeError::LooksLikeClientSecret);
         }
@@ -437,7 +440,9 @@ fn fetch_endpoint_json<T: HttpTransport, C: Clock>(
     let resp = client.execute_enrollment_probe(endpoint, bot_token)?;
     match resp.status {
         200..=299 => Ok(resp.body),
-        401 | 403 => Err(OnboardingError::Unauthorized { status: resp.status }),
+        401 | 403 => Err(OnboardingError::Unauthorized {
+            status: resp.status,
+        }),
         status => Err(OnboardingError::UnexpectedHttpStatus { endpoint, status }),
     }
 }
@@ -454,7 +459,8 @@ pub fn verify_candidate<T: HttpTransport, C: Clock>(
     let (bot_user_id, bot_username) = parse_user_me_response(&user_body)?;
 
     let app_body = fetch_endpoint_json(client, "/applications/@me", &raw_token)?;
-    let (bot_app_id, application_name, application_flags) = parse_application_me_response(&app_body)?;
+    let (bot_app_id, application_name, application_flags) =
+        parse_application_me_response(&app_body)?;
 
     let guilds_body = fetch_endpoint_json(client, "/users/@me/guilds", &raw_token)?;
     let guilds = parse_user_guilds_response(&guilds_body)?;
@@ -798,7 +804,10 @@ mod tests {
 
         let mut candidate = verify_candidate(Zeroizing::new(CANARY_TOKEN.to_string()), &client)
             .map_err(|e| e.to_string())?;
-        assert_eq!(candidate.intent_status(), MessageContentIntentStatus::Missing);
+        assert_eq!(
+            candidate.intent_status(),
+            MessageContentIntentStatus::Missing
+        );
         assert!(candidate.guilds().is_empty());
 
         let dbg = format!("{candidate:?}");
@@ -810,10 +819,12 @@ mod tests {
         assert!(!snap_json.contains(CANARY_TOKEN));
         assert!(snap_json.contains(&format!(r#""bot_app_id":"{APP_A}""#)));
 
-        let status = recheck_candidate_intent(&mut candidate, &client).map_err(|e| e.to_string())?;
+        let status =
+            recheck_candidate_intent(&mut candidate, &client).map_err(|e| e.to_string())?;
         assert_eq!(status, MessageContentIntentStatus::Limited);
 
-        let guilds = refresh_candidate_guilds(&mut candidate, &client).map_err(|e| e.to_string())?;
+        let guilds =
+            refresh_candidate_guilds(&mut candidate, &client).map_err(|e| e.to_string())?;
         assert_eq!(guilds.len(), 1);
         assert_eq!(guilds[0].guild_id.as_str(), GUILD_A);
         let serialized_guild = serde_json::to_string(&guilds[0]).map_err(|e| e.to_string())?;

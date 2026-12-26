@@ -16,9 +16,7 @@ use crate::discord_core::lease::{ContextLease, FirewallViolation};
 use crate::discord_core::snowflake::{
     snowflake_to_timestamp_ms, DiscordAttachment, DiscordMessage, SnowflakeError,
 };
-use crate::discord_core::vault_registry::{
-    validate_dir_path, ServerVault, Snowflake, VaultError,
-};
+use crate::discord_core::vault_registry::{validate_dir_path, ServerVault, Snowflake, VaultError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -95,6 +93,14 @@ pub enum HarvesterError {
 
     #[error("path escaped guild archive jail: '{path}'")]
     PathEscape { path: String },
+
+    #[error(
+        "channel_id mismatch: expected '{expected_channel_id}', received '{received_channel_id}'"
+    )]
+    ChannelIdMismatch {
+        expected_channel_id: String,
+        received_channel_id: String,
+    },
 
     #[error("disallowed or invalid attachment URL '{url}': {reason}")]
     InvalidUrl { url: String, reason: String },
@@ -241,6 +247,7 @@ impl ReqwestCdnTransport {
         let client = reqwest::blocking::Client::builder()
             .user_agent("discord-admin-suite/0.1.0")
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| HarvesterError::Transport {
                 attachment_id: "client_init".to_string(),
@@ -252,11 +259,7 @@ impl ReqwestCdnTransport {
 
 impl CdnTransport for ReqwestCdnTransport {
     fn open_stream(&self, url: &str) -> Result<Box<dyn Read>, String> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .map_err(|err| err.to_string())?;
+        let response = self.client.get(url).send().map_err(|err| err.to_string())?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!("HTTP {status}"));
@@ -381,7 +384,9 @@ pub fn sanitize_filename(raw: &str) -> String {
 
     // Guard Windows reserved device names (e.g., CON, NUL, COM1.png).
     let (stem, ext) = match candidate.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+        Some((s, e))
+            if !s.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
             (s, Some(e))
         }
         _ => (candidate.as_str(), None),
@@ -510,7 +515,11 @@ pub fn resolve_attachment_path(
     let created_ms = snowflake_to_timestamp_ms(&msg.id)?;
     let dt = unix_ms_to_utc(created_ms);
 
-    let channel_slug = slugify_segment(channel_name.unwrap_or("channel"), "channel", MAX_CHANNEL_SLUG_LEN);
+    let channel_slug = slugify_segment(
+        channel_name.unwrap_or("channel"),
+        "channel",
+        MAX_CHANNEL_SLUG_LEN,
+    );
     let channel_dir = format!("{channel_slug}_{}", channel_id.as_str());
     let month_dir = format!("{:04}-{:02}", dt.year, dt.month);
 
@@ -646,12 +655,13 @@ fn stream_to_part_and_commit<T: CdnTransport, C: FnMut() -> bool>(
     }
 
     let part_path = part_path_for(target_path);
-    let mut reader = transport
-        .open_stream(&attachment.url)
-        .map_err(|reason| HarvesterError::Transport {
-            attachment_id: attachment.id.to_string(),
-            reason,
-        })?;
+    let mut reader =
+        transport
+            .open_stream(&attachment.url)
+            .map_err(|reason| HarvesterError::Transport {
+                attachment_id: attachment.id.to_string(),
+                reason,
+            })?;
 
     let mut file = File::create(&part_path).map_err(|err| HarvesterError::Io(err.to_string()))?;
     let mut buffer = vec![0u8; config.stream_chunk_bytes];
@@ -812,6 +822,12 @@ where
     let mut cancelled = false;
 
     'outer: for msg in req.messages {
+        if msg.channel_id != *req.channel_id {
+            return Err(HarvesterError::ChannelIdMismatch {
+                expected_channel_id: req.channel_id.to_string(),
+                received_channel_id: msg.channel_id.to_string(),
+            });
+        }
         for att in &msg.attachments {
             if is_cancelled() {
                 cancelled = true;
@@ -994,7 +1010,11 @@ mod tests {
         dir
     }
 
-    fn make_vault(base_dir: &Path, guild_name: &str, guild_id: &str) -> Result<ServerVault, VaultError> {
+    fn make_vault(
+        base_dir: &Path,
+        guild_name: &str,
+        guild_id: &str,
+    ) -> Result<ServerVault, VaultError> {
         let gid = Snowflake::parse(guild_id)?;
         Ok(ServerVault {
             context_id: format!("ctx-{guild_id}"),
@@ -1051,9 +1071,17 @@ mod tests {
             .iter()
             .map(|h| (*h).to_string())
             .collect();
-        assert!(validate_cdn_url("https://cdn.discordapp.com/attachments/1/2/pic.png", &hosts).is_ok());
-        assert!(validate_cdn_url("https://media.discordapp.net/attachments/1/2/pic.png", &hosts).is_ok());
-        assert!(validate_cdn_url("http://cdn.discordapp.com/attachments/1/2/pic.png", &hosts).is_err());
+        assert!(
+            validate_cdn_url("https://cdn.discordapp.com/attachments/1/2/pic.png", &hosts).is_ok()
+        );
+        assert!(validate_cdn_url(
+            "https://media.discordapp.net/attachments/1/2/pic.png",
+            &hosts
+        )
+        .is_ok());
+        assert!(
+            validate_cdn_url("http://cdn.discordapp.com/attachments/1/2/pic.png", &hosts).is_err()
+        );
         assert!(validate_cdn_url("https://evil.example.com/pic.png", &hosts).is_err());
         assert!(validate_cdn_url("https://user@cdn.discordapp.com/pic.png", &hosts).is_err());
     }
@@ -1082,7 +1110,12 @@ mod tests {
             width: None,
             height: None,
         };
-        let msg = make_message(1_735_689_600_000, channel_id.as_str(), "Alice Doe", vec![att])?;
+        let msg = make_message(
+            1_735_689_600_000,
+            channel_id.as_str(),
+            "Alice Doe",
+            vec![att],
+        )?;
 
         let req = HarvestRequest {
             vault: &vault,
@@ -1117,7 +1150,9 @@ mod tests {
             .entries
             .get("333333333333333333")
             .ok_or("missing manifest entry")?;
-        assert!(entry.relative_path.starts_with("general-chat_222222222222222222/2025-01/20250101_000000_alice-doe_333333333333333333_"));
+        assert!(entry.relative_path.starts_with(
+            "general-chat_222222222222222222/2025-01/20250101_000000_alice-doe_333333333333333333_"
+        ));
         assert_eq!(entry.sanitized_filename, "photo_.png");
         let saved_bytes = fs::read(guild_root.join(&entry.relative_path))?;
         assert_eq!(saved_bytes, payload);
@@ -1141,7 +1176,8 @@ mod tests {
     }
 
     #[test]
-    fn harvest_rejects_size_mismatch_and_cleans_part_file() -> Result<(), Box<dyn std::error::Error>> {
+    fn harvest_rejects_size_mismatch_and_cleans_part_file() -> Result<(), Box<dyn std::error::Error>>
+    {
         let base = temp_dir("size-mismatch");
         let vault = make_vault(&base, "Alpha Guild", "111111111111114821")?;
         let mut manager = LeaseManager::new();
@@ -1202,7 +1238,8 @@ mod tests {
     }
 
     #[test]
-    fn harvest_rejects_foreign_guild_lease_and_manifest() -> Result<(), Box<dyn std::error::Error>> {
+    fn harvest_rejects_foreign_guild_lease_and_manifest() -> Result<(), Box<dyn std::error::Error>>
+    {
         let base = temp_dir("foreign-guild");
         let vault_a = make_vault(&base, "Shared Name", "111111111111114821")?;
         let vault_b = make_vault(&base, "Shared Name", "999999999999999999")?;
@@ -1230,7 +1267,9 @@ mod tests {
         );
         assert!(matches!(
             err,
-            Err(HarvesterError::Firewall(FirewallViolation::ForeignGuild { .. }))
+            Err(HarvesterError::Firewall(
+                FirewallViolation::ForeignGuild { .. }
+            ))
         ));
 
         // Poison vault_a directory with vault_b's manifest -> must fail closed.
@@ -1239,7 +1278,9 @@ mod tests {
         let err2 = load_manifest(&guild_root_a, &vault_a);
         assert!(matches!(
             err2,
-            Err(HarvesterError::Firewall(FirewallViolation::ForeignGuild { .. }))
+            Err(HarvesterError::Firewall(
+                FirewallViolation::ForeignGuild { .. }
+            ))
         ));
 
         let _ = fs::remove_dir_all(&base);

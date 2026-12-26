@@ -66,8 +66,24 @@ fn default_filter_excludes_pinned_messages() -> Result<(), Box<dyn std::error::E
     assert!(filter.exclude_pinned);
 
     let compiled = CompiledFilter::compile(&filter, NOW_MS)?;
-    let pinned_msg = make_msg(make_sf(NOW_MS - 1_000, 1)?, "100", false, true, "keep me", vec![], vec![])?;
-    let normal_msg = make_msg(make_sf(NOW_MS - 2_000, 2)?, "100", false, false, "drop me", vec![], vec![])?;
+    let pinned_msg = make_msg(
+        make_sf(NOW_MS - 1_000, 1)?,
+        "100",
+        false,
+        true,
+        "keep me",
+        vec![],
+        vec![],
+    )?;
+    let normal_msg = make_msg(
+        make_sf(NOW_MS - 2_000, 2)?,
+        "100",
+        false,
+        false,
+        "drop me",
+        vec![],
+        vec![],
+    )?;
 
     let messages = [pinned_msg, normal_msg];
     let outcome = compiled.apply(&messages)?;
@@ -80,9 +96,26 @@ fn default_filter_excludes_pinned_messages() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn date_presets_and_keep_recent_n_preserve_newest_records() -> Result<(), Box<dyn std::error::Error>> {
-    let m_newest = make_msg(make_sf(NOW_MS - 1_000, 1)?, "100", false, false, "n1", vec![], vec![])?;
-    let m_second = make_msg(make_sf(NOW_MS - 2_000, 2)?, "100", false, false, "n2", vec![], vec![])?;
+fn date_presets_and_keep_recent_n_preserve_newest_records() -> Result<(), Box<dyn std::error::Error>>
+{
+    let m_newest = make_msg(
+        make_sf(NOW_MS - 1_000, 1)?,
+        "100",
+        false,
+        false,
+        "n1",
+        vec![],
+        vec![],
+    )?;
+    let m_second = make_msg(
+        make_sf(NOW_MS - 2_000, 2)?,
+        "100",
+        false,
+        false,
+        "n2",
+        vec![],
+        vec![],
+    )?;
     let m_old = make_msg(
         make_sf(NOW_MS - FOURTEEN_DAYS_MS - 5_000, 3)?,
         "100",
@@ -161,7 +194,8 @@ fn media_chips_mime_prefixes_extensions_and_size_bounds_filter_attachments(
 }
 
 #[test]
-fn author_reaction_and_content_regex_predicates_compose() -> Result<(), Box<dyn std::error::Error>> {
+fn author_reaction_and_content_regex_predicates_compose() -> Result<(), Box<dyn std::error::Error>>
+{
     let bot_msg = make_msg(
         make_sf(NOW_MS - 1_000, 1)?,
         "200",
@@ -169,7 +203,10 @@ fn author_reaction_and_content_regex_predicates_compose() -> Result<(), Box<dyn 
         false,
         "ALERT: deploy failed",
         vec![],
-        vec![DiscordReaction { count: 2, me: false }],
+        vec![DiscordReaction {
+            count: 2,
+            me: false,
+        }],
     )?;
     let human_msg = make_msg(
         make_sf(NOW_MS - 2_000, 2)?,
@@ -178,7 +215,10 @@ fn author_reaction_and_content_regex_predicates_compose() -> Result<(), Box<dyn 
         false,
         "ALERT: human note",
         vec![],
-        vec![DiscordReaction { count: 1, me: false }],
+        vec![DiscordReaction {
+            count: 1,
+            me: false,
+        }],
     )?;
     let highly_reacted_bot = make_msg(
         make_sf(NOW_MS - 3_000, 3)?,
@@ -187,7 +227,10 @@ fn author_reaction_and_content_regex_predicates_compose() -> Result<(), Box<dyn 
         false,
         "ALERT: important",
         vec![],
-        vec![DiscordReaction { count: 10, me: false }],
+        vec![DiscordReaction {
+            count: 10,
+            me: false,
+        }],
     )?;
     let me_reacted_bot = make_msg(
         make_sf(NOW_MS - 4_000, 4)?,

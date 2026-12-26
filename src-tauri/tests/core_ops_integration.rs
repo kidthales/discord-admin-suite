@@ -93,19 +93,19 @@ struct SpyTransportState {
 struct SpyTransport(Arc<Mutex<SpyTransportState>>);
 
 impl SpyTransport {
-    fn with_statuses(statuses: &[u16]) -> Self {
-        let responses = statuses
-            .iter()
-            .map(|&status| HttpResponse {
-                status,
-                headers: Vec::new(),
-                body: String::new(),
-            })
-            .collect();
+    fn with_responses(responses: Vec<HttpResponse>) -> Self {
         Self(Arc::new(Mutex::new(SpyTransportState {
-            responses,
+            responses: responses.into(),
             requests: Vec::new(),
         })))
+    }
+
+    fn channel_meta_response(channel_id: &str, guild_id: &str, name: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: format!(r#"{{"id":"{channel_id}","guild_id":"{guild_id}","name":"{name}"}}"#),
+        }
     }
 
     fn requests(&self) -> Vec<HttpRequest> {
@@ -221,15 +221,19 @@ fn make_att(id: &str, filename: &str, size: u64, url: &str) -> Result<DiscordAtt
 }
 
 #[test]
-fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base()
--> Result<(), Box<dyn std::error::Error>> {
+fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("same-name")?;
     let vault_a = make_vault(tmp.path(), "Community Hub", GUILD_A)?;
     let vault_b = make_vault(tmp.path(), "Community Hub", GUILD_B)?;
 
     assert_ne!(vault_a.harvest_folder_name, vault_b.harvest_folder_name);
-    assert!(vault_a.harvest_folder_name.ends_with(&format!("_{GUILD_A}")));
-    assert!(vault_b.harvest_folder_name.ends_with(&format!("_{GUILD_B}")));
+    assert!(vault_a
+        .harvest_folder_name
+        .ends_with(&format!("_{GUILD_A}")));
+    assert!(vault_b
+        .harvest_folder_name
+        .ends_with(&format!("_{GUILD_B}")));
 
     let root_a = harvester::resolve_locked_guild_root(&vault_a)?;
     let root_b = harvester::resolve_locked_guild_root(&vault_b)?;
@@ -242,8 +246,14 @@ fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base()
     cdn.insert_ok(url_b, b"BETA!!");
 
     let channel_id = Snowflake::parse(CHANNEL_ID)?;
-    let msg_a = make_msg(NOW_MS - 1_000, vec![make_att("100001", "same.png", 5, url_a)?])?;
-    let msg_b = make_msg(NOW_MS - 1_000, vec![make_att("200002", "same.png", 6, url_b)?])?;
+    let msg_a = make_msg(
+        NOW_MS - 1_000,
+        vec![make_att("100001", "same.png", 5, url_a)?],
+    )?;
+    let msg_b = make_msg(
+        NOW_MS - 1_000,
+        vec![make_att("200002", "same.png", 6, url_b)?],
+    )?;
 
     let mut mgr = LeaseManager::new();
     let snap_a = mgr.open_lease(&vault_a, Zeroizing::new("tok-a".to_string()))?;
@@ -284,7 +294,9 @@ fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base()
     );
     assert!(matches!(
         cross_err,
-        Err(HarvesterError::Firewall(FirewallViolation::ForeignGuild { .. }))
+        Err(HarvesterError::Firewall(
+            FirewallViolation::ForeignGuild { .. }
+        ))
     ));
 
     mgr.close_lease()?;
@@ -325,8 +337,8 @@ fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base()
 }
 
 #[test]
-fn phase1_fault_injected_transport_and_size_mismatch_abort_with_zero_deletes()
--> Result<(), Box<dyn std::error::Error>> {
+fn phase1_fault_injected_transport_and_size_mismatch_abort_with_zero_deletes(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("barrier-abort")?;
     let vault = make_vault(tmp.path(), "Alpha", GUILD_A)?;
     let channel_id = Snowflake::parse(CHANNEL_ID)?;
@@ -342,13 +354,20 @@ fn phase1_fault_injected_transport_and_size_mismatch_abort_with_zero_deletes()
     let cdn_fail = MockCdn::default();
     cdn_fail.insert_err(bad_url, "HTTP 500 Internal Server Error");
 
-    let transport = SpyTransport::default();
+    let transport = SpyTransport::with_responses(vec![
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+    ]);
     let client = DiscordRestClient::new(
         transport.clone(),
         RecordingClock::new(),
         GovernorConfig::default(),
     )?;
-    let msg1 = make_msg(NOW_MS - 1_000, vec![make_att("500001", "broken.png", 10, bad_url)?])?;
+    let msg1 = make_msg(
+        NOW_MS - 1_000,
+        vec![make_att("500001", "broken.png", 10, bad_url)?],
+    )?;
     let msg2 = make_msg(NOW_MS - 2_000, Vec::new())?;
     let req = PurgeRequest {
         vault: &vault,
@@ -378,7 +397,13 @@ fn phase1_fault_injected_transport_and_size_mismatch_abort_with_zero_deletes()
             ..
         })
     ));
-    assert!(transport.requests().is_empty(), "expected 0 deletes on Phase 1 failure");
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .all(|r| r.method == HttpMethod::Get),
+        "expected 0 deletes on Phase 1 failure"
+    );
     assert_eq!(phases.last().copied(), Some(PurgePhase::Aborted));
 
     // Fault 2: Byte-size mismatch during Phase 1 -> 0 DELETE/bulk-delete requests.
@@ -407,8 +432,17 @@ fn phase1_fault_injected_transport_and_size_mismatch_abort_with_zero_deletes()
         &PurgeControl::new(),
         |_| {},
     );
-    assert!(matches!(err2, Err(PurgerError::Phase1BarrierAborted { .. })));
-    assert!(transport.requests().is_empty(), "expected 0 deletes on size mismatch");
+    assert!(matches!(
+        err2,
+        Err(PurgerError::Phase1BarrierAborted { .. })
+    ));
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .all(|r| r.method == HttpMethod::Get),
+        "expected 0 deletes on size mismatch"
+    );
 
     // Fault 3: Pre-cancelled control during Phase 1 -> 0 DELETE/bulk-delete requests.
     let cancelled = PurgeControl::new();
@@ -429,20 +463,83 @@ fn phase1_fault_injected_transport_and_size_mismatch_abort_with_zero_deletes()
             ..
         })
     ));
-    assert!(transport.requests().is_empty(), "expected 0 deletes on Phase 1 cancel");
+    assert!(
+        transport
+            .requests()
+            .iter()
+            .all(|r| r.method == HttpMethod::Get),
+        "expected 0 deletes on Phase 1 cancel"
+    );
     Ok(())
 }
 
 #[test]
-fn confirmation_guard_blocks_mismatch_before_archive_or_delete()
--> Result<(), Box<dyn std::error::Error>> {
+fn purger_blocks_foreign_guild_channel_before_archive_or_delete(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new("foreign-guild-purge")?;
+    let vault = make_vault(tmp.path(), "Alpha", GUILD_A)?;
+    let channel_id = Snowflake::parse(CHANNEL_ID)?;
+    let confirm = purger::expected_confirmation_token(&vault.guild_id, "general");
+
+    let mut mgr = LeaseManager::new();
+    let snap = mgr.open_lease(&vault, Zeroizing::new("tok-a".to_string()))?;
+
+    let transport = SpyTransport::with_responses(vec![SpyTransport::channel_meta_response(
+        CHANNEL_ID, GUILD_B, "general",
+    )]);
+    let client = DiscordRestClient::new(
+        transport.clone(),
+        RecordingClock::new(),
+        GovernorConfig::default(),
+    )?;
+    let msg = make_msg(NOW_MS - 1_000, Vec::new())?;
+    let req = PurgeRequest {
+        vault: &vault,
+        channel_id: &channel_id,
+        channel_name: "general",
+        confirmation_token: &confirm,
+        messages: &[msg],
+        expected_epoch: snap.lease_epoch,
+        now_unix_ms: NOW_MS,
+    };
+
+    let err = purger::execute_two_phase_purge(
+        &client,
+        &MockCdn::default(),
+        mgr.active_lease()?,
+        &req,
+        &PurgeConfig::default(),
+        &PurgeControl::new(),
+        |_| {},
+    );
+    assert!(matches!(
+        err,
+        Err(PurgerError::Pager(
+            discord_admin_suite_lib::discord_core::snowflake::PagerError::Firewall(
+                FirewallViolation::ForeignGuild { .. }
+            )
+        ))
+    ));
+    let sent = transport.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, HttpMethod::Get);
+    Ok(())
+}
+
+#[test]
+fn confirmation_guard_blocks_mismatch_before_archive_or_delete(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("confirm-guard")?;
     let vault = make_vault(tmp.path(), "Alpha", GUILD_A)?;
     let channel_id = Snowflake::parse(CHANNEL_ID)?;
     let mut mgr = LeaseManager::new();
     let snap = mgr.open_lease(&vault, Zeroizing::new("tok-a".to_string()))?;
 
-    let transport = SpyTransport::default();
+    let transport = SpyTransport::with_responses(vec![
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+    ]);
     let client = DiscordRestClient::new(
         transport.clone(),
         RecordingClock::new(),
@@ -474,8 +571,8 @@ fn confirmation_guard_blocks_mismatch_before_archive_or_delete()
 }
 
 #[test]
-fn purger_uses_bulk_delete_for_recent_and_throttled_single_for_old_messages()
--> Result<(), Box<dyn std::error::Error>> {
+fn purger_uses_bulk_delete_for_recent_and_throttled_single_for_old_messages(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("bulk-vs-single")?;
     let vault = make_vault(tmp.path(), "Alpha", GUILD_A)?;
     let channel_id = Snowflake::parse(CHANNEL_ID)?;
@@ -489,7 +586,10 @@ fn purger_uses_bulk_delete_for_recent_and_throttled_single_for_old_messages()
     cdn.insert_ok(att_url, b"OKDATA");
 
     // 3 recent (<14d) messages with bulk_batch_size = 2 -> 1 bulk batch of 2 + 1 deferred single
-    let r1 = make_msg(NOW_MS - 1_000, vec![make_att("600001", "ok.png", 6, att_url)?])?;
+    let r1 = make_msg(
+        NOW_MS - 1_000,
+        vec![make_att("600001", "ok.png", 6, att_url)?],
+    )?;
     let r2 = make_msg(NOW_MS - 2_000, Vec::new())?;
     let r3 = make_msg(NOW_MS - 3_000, Vec::new())?;
     // 2 old (>=14d) messages -> 2 throttled single deletes
@@ -497,8 +597,31 @@ fn purger_uses_bulk_delete_for_recent_and_throttled_single_for_old_messages()
     let o2 = make_msg(NOW_MS - FOURTEEN_DAYS_MS - 2_000, Vec::new())?;
 
     let clock = RecordingClock::new();
-    let transport = SpyTransport::with_statuses(&[204, 204, 204, 204]);
-    let client = DiscordRestClient::new(transport.clone(), clock.clone(), GovernorConfig::default())?;
+    let transport = SpyTransport::with_responses(vec![
+        SpyTransport::channel_meta_response(CHANNEL_ID, GUILD_A, "general"),
+        HttpResponse {
+            status: 204,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+        HttpResponse {
+            status: 204,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+        HttpResponse {
+            status: 204,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+        HttpResponse {
+            status: 204,
+            headers: Vec::new(),
+            body: String::new(),
+        },
+    ]);
+    let client =
+        DiscordRestClient::new(transport.clone(), clock.clone(), GovernorConfig::default())?;
 
     let config = PurgeConfig {
         backup_before_purge: true,
@@ -539,18 +662,29 @@ fn purger_uses_bulk_delete_for_recent_and_throttled_single_for_old_messages()
     assert_eq!(outcome.failed_count, 0);
 
     let sent = transport.requests();
-    assert_eq!(sent.len(), 4);
-    assert_eq!(sent[0].method, HttpMethod::Post);
-    assert!(sent[0].url.ends_with(&format!("/channels/{CHANNEL_ID}/messages/bulk-delete")));
-    let bulk_body = sent[0].body.as_deref().ok_or("missing bulk body")?;
+    assert_eq!(sent.len(), 5);
+    assert_eq!(sent[0].method, HttpMethod::Get);
+    assert!(sent[0].url.ends_with(&format!("/channels/{CHANNEL_ID}")));
+    assert_eq!(sent[1].method, HttpMethod::Post);
+    assert!(sent[1]
+        .url
+        .ends_with(&format!("/channels/{CHANNEL_ID}/messages/bulk-delete")));
+    let bulk_body = sent[1].body.as_deref().ok_or("missing bulk body")?;
     let parsed: serde_json::Value = serde_json::from_str(bulk_body)?;
-    let ids = parsed["messages"].as_array().ok_or("missing messages array")?;
+    let ids = parsed["messages"]
+        .as_array()
+        .ok_or("missing messages array")?;
     assert_eq!(ids.len(), 2);
-    assert!(ids.iter().all(|v| v.is_string()), "Snowflakes must be decimal strings");
+    assert!(
+        ids.iter().all(|v| v.is_string()),
+        "Snowflakes must be decimal strings"
+    );
 
-    for single_req in &sent[1..] {
+    for single_req in &sent[2..] {
         assert_eq!(single_req.method, HttpMethod::Delete);
-        assert!(single_req.url.contains(&format!("/channels/{CHANNEL_ID}/messages/")));
+        assert!(single_req
+            .url
+            .contains(&format!("/channels/{CHANNEL_ID}/messages/")));
     }
 
     // 3 single deletes -> 2 throttle sleeps of 250ms between them.
@@ -560,9 +694,9 @@ fn purger_uses_bulk_delete_for_recent_and_throttled_single_for_old_messages()
     );
 
     // Every emitted progress event must be fenced by (lease_epoch, guild_id).
-    assert!(progress_events.iter().all(|p| {
-        p.lease_epoch == snap.lease_epoch && p.guild_id.as_str() == GUILD_A
-    }));
+    assert!(progress_events
+        .iter()
+        .all(|p| { p.lease_epoch == snap.lease_epoch && p.guild_id.as_str() == GUILD_A }));
 
     // Verify snake_case JSON and decimal string Snowflakes on serialized outcome.
     let outcome_json = serde_json::to_value(&outcome)?;

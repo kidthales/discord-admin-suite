@@ -24,7 +24,9 @@ use crate::discord_core::harvester::{
     HarvesterError,
 };
 use crate::discord_core::lease::{ContextLease, FirewallViolation};
-use crate::discord_core::snowflake::{is_older_than_14_days, DiscordMessage, SnowflakeError};
+use crate::discord_core::snowflake::{
+    self, is_older_than_14_days, DiscordMessage, PagerError, SnowflakeError,
+};
 use crate::discord_core::vault_registry::{ServerVault, Snowflake};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -214,9 +216,10 @@ pub enum PurgerError {
     #[error(transparent)]
     Harvester(#[from] HarvesterError),
 
-    #[error(
-        "purge confirmation mismatch: expected '{expected}', received '{received}'"
-    )]
+    #[error(transparent)]
+    Pager(#[from] PagerError),
+
+    #[error("purge confirmation mismatch: expected '{expected}', received '{received}'")]
     ConfirmationMismatch { expected: String, received: String },
 
     #[error(
@@ -434,7 +437,11 @@ where
             size: config.bulk_batch_size,
         });
     }
-    verify_purge_confirmation(&req.vault.guild_id, req.channel_name, req.confirmation_token)?;
+    verify_purge_confirmation(
+        &req.vault.guild_id,
+        req.channel_name,
+        req.confirmation_token,
+    )?;
 
     for msg in req.messages {
         if msg.channel_id != *req.channel_id {
@@ -443,6 +450,25 @@ where
                 received_channel_id: msg.channel_id.to_string(),
             });
         }
+    }
+
+    // Verify authoritative guild ownership via Discord channel metadata before any archive or delete.
+    let channel_meta = snowflake::verify_channel_belongs_to_lease(
+        rest_client,
+        lease,
+        req.channel_id,
+        req.expected_epoch,
+    )?;
+    if let Some(authoritative_name) = channel_meta
+        .name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+    {
+        verify_purge_confirmation(
+            &req.vault.guild_id,
+            authoritative_name,
+            req.confirmation_token,
+        )?;
     }
 
     let (bulk_msgs, single_msgs) = partition_by_bulk_cutoff(req.messages, req.now_unix_ms)?;
@@ -523,7 +549,9 @@ where
             lease,
             &harvest_req,
             &config.harvester,
-            |_hp: &HarvestProgress| {
+            |hp: &HarvestProgress| {
+                outcome.archived_count = hp.completed_count;
+                outcome.archived_skipped = hp.skipped_count;
                 emit_progress(
                     &mut on_progress,
                     lease,
@@ -543,7 +571,10 @@ where
                     outcome.phase1_aborted = true;
                     outcome.cancelled = matches!(
                         err,
-                        PurgerError::Phase1BarrierAborted { cancelled: true, .. }
+                        PurgerError::Phase1BarrierAborted {
+                            cancelled: true,
+                            ..
+                        }
                     );
                     emit_progress(
                         &mut on_progress,
@@ -632,10 +663,7 @@ where
     }
 
     // Phase 2b: Trailing `<14d` singleton (if any) + all `>=14d` throttled single deletes.
-    let all_single: Vec<&DiscordMessage> = deferred_single
-        .into_iter()
-        .chain(single_msgs)
-        .collect();
+    let all_single: Vec<&DiscordMessage> = deferred_single.into_iter().chain(single_msgs).collect();
 
     for (idx, msg) in all_single.iter().enumerate() {
         if control.wait_if_paused(rest_client.clock(), config.pause_poll_interval) {

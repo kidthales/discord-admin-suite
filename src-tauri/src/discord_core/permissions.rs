@@ -70,9 +70,7 @@ pub const CHANNEL_TYPE_GUILD_FORUM: u8 = 15;
 pub fn is_thread_channel_type(channel_type: u8) -> bool {
     matches!(
         channel_type,
-        CHANNEL_TYPE_ANNOUNCEMENT_THREAD
-            | CHANNEL_TYPE_PUBLIC_THREAD
-            | CHANNEL_TYPE_PRIVATE_THREAD
+        CHANNEL_TYPE_ANNOUNCEMENT_THREAD | CHANNEL_TYPE_PUBLIC_THREAD | CHANNEL_TYPE_PRIVATE_THREAD
     )
 }
 
@@ -353,7 +351,10 @@ pub fn evaluate_channel_permissions(
     let base = compute_base_permissions(lease.guild_id(), roles, member);
     let (overwrites, inherited_from_parent_id) = if is_thread_channel_type(channel.channel_type) {
         if let Some(parent) = parent_channel {
-            (parent.permission_overwrites.as_slice(), Some(parent.id.clone()))
+            (
+                parent.permission_overwrites.as_slice(),
+                Some(parent.id.clone()),
+            )
         } else {
             (channel.permission_overwrites.as_slice(), None)
         }
@@ -375,8 +376,8 @@ pub fn evaluate_channel_permissions(
         || (can_view_channel && has_connect && effective & PERM_READ_MESSAGE_HISTORY != 0);
     let can_manage_messages = is_administrator
         || (can_view_channel && has_connect && effective & PERM_MANAGE_MESSAGES != 0);
-    let can_manage_threads =
-        is_administrator || (can_view_channel && has_connect && effective & PERM_MANAGE_THREADS != 0);
+    let can_manage_threads = is_administrator
+        || (can_view_channel && has_connect && effective & PERM_MANAGE_THREADS != 0);
 
     let mut missing_for_scan = Vec::new();
     let mut missing_for_purge = Vec::new();
@@ -479,9 +480,7 @@ pub fn build_guild_channel_tree(
             continue;
         }
         let permissions = evaluate_channel_permissions(lease, ch, None, roles, member)?;
-        let mut threads = threads_by_parent
-            .remove(ch.id.as_str())
-            .unwrap_or_default();
+        let mut threads = threads_by_parent.remove(ch.id.as_str()).unwrap_or_default();
         threads.sort_by(|a, b| a.thread.name.cmp(&b.thread.name));
 
         let cat_key = ch
@@ -724,9 +723,11 @@ pub fn fetch_guild_channel_tree<T: HttpTransport, C: Clock>(
         },
     )?;
     let member_payload: GuildMemberRolesPayload =
-        serde_json::from_str(&member_body).map_err(|err| PermissionFetchError::InvalidResponse {
-            endpoint: "/guilds/{guild_id}/members/{user_id}",
-            reason: err.to_string(),
+        serde_json::from_str(&member_body).map_err(|err| {
+            PermissionFetchError::InvalidResponse {
+                endpoint: "/guilds/{guild_id}/members/{user_id}",
+                reason: err.to_string(),
+            }
         })?;
 
     let member = BotMemberContext {
@@ -899,8 +900,8 @@ mod tests {
     }
 
     #[test]
-    fn missing_view_channel_blocks_scan_and_purge_flags_and_threads_inherit_parent()
-    -> Result<(), String> {
+    fn missing_view_channel_blocks_scan_and_purge_flags_and_threads_inherit_parent(
+    ) -> Result<(), String> {
         let mgr = open_lease(GUILD_A)?;
         let lease = mgr.active_lease().map_err(|e| e.to_string())?;
         let roles = vec![GuildRole {
@@ -942,7 +943,10 @@ mod tests {
         assert!(!report.can_read_history);
         assert!(!report.can_manage_messages);
         assert_eq!(
-            report.inherited_from_parent_id.as_ref().map(Snowflake::as_str),
+            report
+                .inherited_from_parent_id
+                .as_ref()
+                .map(Snowflake::as_str),
             Some(CHAN_GENERAL)
         );
         assert_eq!(
@@ -957,8 +961,8 @@ mod tests {
     }
 
     #[test]
-    fn channel_tree_groups_categories_attaches_threads_and_rejects_foreign_guild()
-    -> Result<(), String> {
+    fn channel_tree_groups_categories_attaches_threads_and_rejects_foreign_guild(
+    ) -> Result<(), String> {
         let mgr = open_lease(GUILD_A)?;
         let lease = mgr.active_lease().map_err(|e| e.to_string())?;
         let roles = vec![GuildRole {
@@ -1058,8 +1062,8 @@ mod tests {
     }
 
     #[test]
-    fn discord_v10_wire_payload_deserializes_integer_type_and_overwrite_discriminators()
-    -> Result<(), String> {
+    fn discord_v10_wire_payload_deserializes_integer_type_and_overwrite_discriminators(
+    ) -> Result<(), String> {
         let v10_channel_json = format!(
             r#"{{
                 "id": "{CHAN_GENERAL}",
@@ -1090,8 +1094,8 @@ mod tests {
     }
 
     #[test]
-    fn voice_and_stage_channels_require_connect_permission_unless_administrator()
-    -> Result<(), String> {
+    fn voice_and_stage_channels_require_connect_permission_unless_administrator(
+    ) -> Result<(), String> {
         let mgr = open_lease(GUILD_A)?;
         let lease = mgr.active_lease().map_err(|e| e.to_string())?;
         let roles = vec![GuildRole {
@@ -1123,12 +1127,14 @@ mod tests {
 
             // Granting CONNECT unlocks scan and purge.
             let mut voice_with_connect = voice;
-            voice_with_connect.permission_overwrites.push(PermissionOverwrite {
-                id: sf(BOT_USER)?,
-                kind: OverwriteKind::Member,
-                allow: PERM_CONNECT,
-                deny: 0,
-            });
+            voice_with_connect
+                .permission_overwrites
+                .push(PermissionOverwrite {
+                    id: sf(BOT_USER)?,
+                    kind: OverwriteKind::Member,
+                    allow: PERM_CONNECT,
+                    deny: 0,
+                });
             let ok_report =
                 evaluate_channel_permissions(lease, &voice_with_connect, None, &roles, &member)
                     .map_err(|e| e.to_string())?;
@@ -1224,7 +1230,9 @@ mod tests {
         assert_eq!(tree.categories[0].channels.len(), 1);
         let voice_perms = &tree.categories[0].channels[0].permissions;
         assert!(!voice_perms.can_read_history);
-        assert!(voice_perms.missing_for_scan.contains(&"CONNECT".to_string()));
+        assert!(voice_perms
+            .missing_for_scan
+            .contains(&"CONNECT".to_string()));
         Ok(())
     }
 
@@ -1237,9 +1245,8 @@ mod tests {
             serde_json::from_str(&null_name_json).map_err(|e| e.to_string())?;
         assert_eq!(null_chan.name, "");
 
-        let omitted_name_json = format!(
-            r#"{{"id":"{CHAN_GENERAL}","guild_id":"{GUILD_A}","type":0,"position":1}}"#
-        );
+        let omitted_name_json =
+            format!(r#"{{"id":"{CHAN_GENERAL}","guild_id":"{GUILD_A}","type":0,"position":1}}"#);
         let omitted_chan: GuildChannel =
             serde_json::from_str(&omitted_name_json).map_err(|e| e.to_string())?;
         assert_eq!(omitted_chan.name, "");

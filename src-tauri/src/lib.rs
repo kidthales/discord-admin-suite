@@ -32,6 +32,7 @@ use discord_core::vault_registry::{
 use discord_core::AppInfo;
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -53,7 +54,10 @@ impl IpcError {
     }
 
     fn lock_poisoned(resource: &str) -> Self {
-        Self::new("lock_poisoned", format!("internal {resource} lock poisoned"))
+        Self::new(
+            "lock_poisoned",
+            format!("internal {resource} lock poisoned"),
+        )
     }
 
     fn task_join(err: impl std::fmt::Display) -> Self {
@@ -202,6 +206,9 @@ impl From<HarvesterError> for IpcError {
                 Self::new("total_budget_exceeded", err.to_string())
             }
             HarvesterError::SizeMismatch { .. } => Self::new("size_mismatch", err.to_string()),
+            HarvesterError::ChannelIdMismatch { .. } => {
+                Self::new("channel_id_mismatch", err.to_string())
+            }
             _ => Self::new("harvester_error", err.to_string()),
         }
     }
@@ -213,6 +220,7 @@ impl From<PurgerError> for IpcError {
             PurgerError::Firewall(violation) => Self::from(violation),
             PurgerError::Client(client_err) => Self::from(client_err),
             PurgerError::Harvester(harv_err) => Self::from(harv_err),
+            PurgerError::Pager(pager_err) => Self::from(pager_err),
             PurgerError::ConfirmationMismatch { .. } => {
                 Self::new("confirmation_mismatch", err.to_string())
             }
@@ -264,6 +272,11 @@ struct EnrollmentCandidateSlot {
     candidate: Option<EnrollmentCandidate>,
 }
 
+struct ActiveCancelSlot {
+    expected_epoch: u64,
+    flag: Arc<AtomicBool>,
+}
+
 /// Application state managed by Tauri holding zero-secret registry metadata, the single-active
 /// `LeaseManager`, at most one ephemeral `zeroize` `EnrollmentCandidate`, and the governed
 /// Discord REST v10 client.
@@ -273,6 +286,7 @@ pub struct AppState {
     enrollment_candidate: Arc<Mutex<EnrollmentCandidateSlot>>,
     discord_client: Arc<DiscordRestClient<ReqwestTransport>>,
     cdn_transport: Arc<ReqwestCdnTransport>,
+    active_cancel: Arc<Mutex<Option<ActiveCancelSlot>>>,
     active_purge: Arc<Mutex<Option<ActivePurgeSlot>>>,
 }
 
@@ -290,6 +304,7 @@ impl AppState {
             enrollment_candidate: Arc::new(Mutex::new(EnrollmentCandidateSlot::default())),
             discord_client: Arc::new(discord_client),
             cdn_transport: Arc::new(cdn_transport),
+            active_cancel: Arc::new(Mutex::new(None)),
             active_purge: Arc::new(Mutex::new(None)),
         })
     }
@@ -449,7 +464,8 @@ fn rotate_vault_token_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C:
     }
 
     // Probe the new token via Discord REST before mutating OS Keyring or vaults.json.
-    let candidate = onboarding::verify_candidate(new_token.clone(), client).map_err(IpcError::from)?;
+    let candidate =
+        onboarding::verify_candidate(new_token.clone(), client).map_err(IpcError::from)?;
     if !candidate.intent_status().is_enabled() {
         return Err(IpcError::from(
             OnboardingError::MessageContentIntentMissing {
@@ -724,14 +740,11 @@ async fn request_lease_cancel(
     expected_epoch: u64,
 ) -> Result<bool, IpcError> {
     let leases = Arc::clone(&state.leases);
+    let active_cancel = Arc::clone(&state.active_cancel);
     let active_purge = Arc::clone(&state.active_purge);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut leases = leases
-            .lock()
-            .map_err(|_| IpcError::lock_poisoned("lease"))?;
-        let cancelled = leases
-            .request_cancel(expected_epoch)
-            .map_err(IpcError::from)?;
+        // Signal cooperative cancellation BEFORE acquiring `leases` so paused/blocked
+        // operations can never deadlock with `request_lease_cancel`.
         if let Ok(slot) = active_purge.lock() {
             if let Some(active) = slot.as_ref() {
                 if active.expected_epoch == expected_epoch {
@@ -739,7 +752,19 @@ async fn request_lease_cancel(
                 }
             }
         }
-        Ok(cancelled)
+        if let Ok(slot) = active_cancel.lock() {
+            if let Some(active) = slot.as_ref() {
+                if active.expected_epoch == expected_epoch {
+                    active.flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut leases = leases
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("lease"))?;
+        leases
+            .request_cancel(expected_epoch)
+            .map_err(IpcError::from)
     })
     .await
     .map_err(IpcError::task_join)?
@@ -963,35 +988,48 @@ async fn scan_channel_messages(
 ) -> Result<ScanChannelResult, IpcError> {
     let leases = Arc::clone(&state.leases);
     let client = Arc::clone(&state.discord_client);
+    let active_cancel = Arc::clone(&state.active_cancel);
     tauri::async_runtime::spawn_blocking(move || {
         let parsed_channel_id = Snowflake::parse(channel_id).map_err(IpcError::from)?;
         let before_cursor = before
             .map(Snowflake::parse)
             .transpose()
             .map_err(IpcError::from)?;
-        let compiled = CompiledFilter::compile(&filter, current_unix_ms()).map_err(IpcError::from)?;
+        let compiled =
+            CompiledFilter::compile(&filter, current_unix_ms()).map_err(IpcError::from)?;
 
-        let op_token = {
+        let (op_token, lease) = {
             let mut guard = leases
                 .lock()
                 .map_err(|_| IpcError::lock_poisoned("lease"))?;
-            let guild_id = guard.active_lease().map_err(IpcError::from)?.guild_id().clone();
-            guard
-                .begin_operation(ActiveOperationKind::ScanningPreview, &guild_id, expected_epoch)
-                .map_err(IpcError::from)?
+            let lease = guard.active_lease_arc().map_err(IpcError::from)?;
+            let token = guard
+                .begin_operation(
+                    ActiveOperationKind::ScanningPreview,
+                    lease.guild_id(),
+                    expected_epoch,
+                )
+                .map_err(IpcError::from)?;
+            (token, lease)
         };
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = active_cancel.lock() {
+            *slot = Some(ActiveCancelSlot {
+                expected_epoch,
+                flag: Arc::clone(&cancel_flag),
+            });
+        }
+
         let result = (|| -> Result<ScanChannelResult, IpcError> {
-            let guard = leases
-                .lock()
-                .map_err(|_| IpcError::lock_poisoned("lease"))?;
-            let lease = guard.active_lease().map_err(IpcError::from)?;
             let mut req = PageRequest::new(&parsed_channel_id, expected_epoch);
             req.limit = DISCORD_MESSAGES_PAGE_LIMIT;
             req.before = before_cursor;
             req.max_pages = max_pages;
-            let paged = snowflake::paginate_channel_messages(&client, lease, &req, || false)
-                .map_err(IpcError::from)?;
+            let paged = snowflake::paginate_channel_messages(&client, &lease, &req, || {
+                cancel_flag.load(Ordering::SeqCst)
+            })
+            .map_err(IpcError::from)?;
             let outcome = compiled.apply(&paged.messages).map_err(IpcError::from)?;
             Ok(ScanChannelResult {
                 lease_epoch: lease.lease_epoch(),
@@ -1006,6 +1044,9 @@ async fn scan_channel_messages(
             })
         })();
 
+        if let Ok(mut slot) = active_cancel.lock() {
+            *slot = None;
+        }
         if let Ok(mut guard) = leases.lock() {
             let _ = guard.finish_operation(&op_token);
         }
@@ -1027,28 +1068,36 @@ async fn harvest_channel_media(
     let registry = Arc::clone(&state.registry);
     let leases = Arc::clone(&state.leases);
     let cdn = Arc::clone(&state.cdn_transport);
+    let active_cancel = Arc::clone(&state.active_cancel);
     tauri::async_runtime::spawn_blocking(move || {
         let parsed_channel_id = Snowflake::parse(channel_id).map_err(IpcError::from)?;
-        let (op_token, context_id) = {
+        let (op_token, lease) = {
             let mut guard = leases
                 .lock()
                 .map_err(|_| IpcError::lock_poisoned("lease"))?;
-            let (cid, guild_id) = {
-                let lease = guard.active_lease().map_err(IpcError::from)?;
-                (lease.context_id().to_string(), lease.guild_id().clone())
-            };
+            let lease = guard.active_lease_arc().map_err(IpcError::from)?;
             let token = guard
-                .begin_operation(ActiveOperationKind::HarvestingMedia, &guild_id, expected_epoch)
+                .begin_operation(
+                    ActiveOperationKind::HarvestingMedia,
+                    lease.guild_id(),
+                    expected_epoch,
+                )
                 .map_err(IpcError::from)?;
-            (token, cid)
+            (token, lease)
         };
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = active_cancel.lock() {
+            *slot = Some(ActiveCancelSlot {
+                expected_epoch,
+                flag: Arc::clone(&cancel_flag),
+            });
+        }
+
         let result = (|| -> Result<HarvestOutcome, IpcError> {
-            let vault = registry.get_vault(&context_id).map_err(IpcError::from)?;
-            let guard = leases
-                .lock()
-                .map_err(|_| IpcError::lock_poisoned("lease"))?;
-            let lease = guard.active_lease().map_err(IpcError::from)?;
+            let vault = registry
+                .get_vault(lease.context_id())
+                .map_err(IpcError::from)?;
             let req = HarvestRequest {
                 vault: &vault,
                 channel_id: &parsed_channel_id,
@@ -1059,17 +1108,20 @@ async fn harvest_channel_media(
             };
             harvester::harvest_attachments(
                 cdn.as_ref(),
-                lease,
+                &lease,
                 &req,
                 &HarvesterConfig::default(),
                 |progress: &HarvestProgress| {
                     let _ = app.emit(EVENT_HARVEST_PROGRESS, progress);
                 },
-                || false,
+                || cancel_flag.load(Ordering::SeqCst),
             )
             .map_err(IpcError::from)
         })();
 
+        if let Ok(mut slot) = active_cancel.lock() {
+            *slot = None;
+        }
         if let Ok(mut guard) = leases.lock() {
             let _ = guard.finish_operation(&op_token);
         }
@@ -1122,18 +1174,19 @@ async fn execute_channel_purge(
     let active_purge = Arc::clone(&state.active_purge);
     tauri::async_runtime::spawn_blocking(move || {
         let parsed_channel_id = Snowflake::parse(channel_id).map_err(IpcError::from)?;
-        let (op_token, context_id) = {
+        let (op_token, lease) = {
             let mut guard = leases
                 .lock()
                 .map_err(|_| IpcError::lock_poisoned("lease"))?;
-            let (cid, guild_id) = {
-                let lease = guard.active_lease().map_err(IpcError::from)?;
-                (lease.context_id().to_string(), lease.guild_id().clone())
-            };
+            let lease = guard.active_lease_arc().map_err(IpcError::from)?;
             let token = guard
-                .begin_operation(ActiveOperationKind::PurgingMessages, &guild_id, expected_epoch)
+                .begin_operation(
+                    ActiveOperationKind::PurgingMessages,
+                    lease.guild_id(),
+                    expected_epoch,
+                )
                 .map_err(IpcError::from)?;
-            (token, cid)
+            (token, lease)
         };
 
         let control = Arc::new(PurgeControl::new());
@@ -1145,11 +1198,9 @@ async fn execute_channel_purge(
         }
 
         let result = (|| -> Result<PurgeOutcome, IpcError> {
-            let vault = registry.get_vault(&context_id).map_err(IpcError::from)?;
-            let guard = leases
-                .lock()
-                .map_err(|_| IpcError::lock_poisoned("lease"))?;
-            let lease = guard.active_lease().map_err(IpcError::from)?;
+            let vault = registry
+                .get_vault(lease.context_id())
+                .map_err(IpcError::from)?;
             let req = PurgeRequest {
                 vault: &vault,
                 channel_id: &parsed_channel_id,
@@ -1168,7 +1219,7 @@ async fn execute_channel_purge(
             purger::execute_two_phase_purge(
                 &client,
                 cdn.as_ref(),
-                lease,
+                &lease,
                 &req,
                 &config,
                 &control,
@@ -1432,8 +1483,8 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_flow_preserves_candidate_on_recoverable_errors_and_commits_on_recheck()
-    -> Result<(), String> {
+    fn onboarding_flow_preserves_candidate_on_recoverable_errors_and_commits_on_recheck(
+    ) -> Result<(), String> {
         let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
         let candidate_slot = Mutex::new(EnrollmentCandidateSlot::default());
         let transport = QueueTransport::default();
@@ -1442,7 +1493,10 @@ mod tests {
             200,
             format!(r#"{{"id":"{BOT_USER}","username":"BuddyBot","bot":true}}"#),
         );
-        transport.push(200, format!(r#"{{"id":"{APP_A}","name":"Buddy","flags":0}}"#));
+        transport.push(
+            200,
+            format!(r#"{{"id":"{APP_A}","name":"Buddy","flags":0}}"#),
+        );
         transport.push(200, "[]");
         // recheck_enrollment_intent: flags=1<<19
         transport.push(
@@ -1481,13 +1535,11 @@ mod tests {
             100,
         );
         assert_eq!(err.err().map(|e| e.code), Some("intent_missing"));
-        assert!(
-            candidate_slot
-                .lock()
-                .map_err(|e| e.to_string())?
-                .candidate
-                .is_some()
-        );
+        assert!(candidate_slot
+            .lock()
+            .map_err(|e| e.to_string())?
+            .candidate
+            .is_some());
 
         // Re-check intent & refresh guilds without re-pasting token.
         let snap2 = recheck_enrollment_intent_inner(&registry, &candidate_slot, &client)
@@ -1506,13 +1558,11 @@ mod tests {
             101,
         );
         assert_eq!(dir_err.err().map(|e| e.code), Some("invalid_directory"));
-        assert!(
-            candidate_slot
-                .lock()
-                .map_err(|e| e.to_string())?
-                .candidate
-                .is_some()
-        );
+        assert!(candidate_slot
+            .lock()
+            .map_err(|e| e.to_string())?
+            .candidate
+            .is_some());
 
         // Valid confirm commits vault and zeroes/clears staged candidate.
         let vault = confirm_enrollment_guild_inner(
@@ -1525,19 +1575,17 @@ mod tests {
         )
         .map_err(|e| e.message)?;
         assert_eq!(vault.guild_id.as_str(), GUILD_A);
-        assert!(
-            candidate_slot
-                .lock()
-                .map_err(|e| e.to_string())?
-                .candidate
-                .is_none()
-        );
+        assert!(candidate_slot
+            .lock()
+            .map_err(|e| e.to_string())?
+            .candidate
+            .is_none());
         Ok(())
     }
 
     #[test]
-    fn clear_enrollment_candidate_during_inflight_probe_prevents_resurrection()
-    -> Result<(), String> {
+    fn clear_enrollment_candidate_during_inflight_probe_prevents_resurrection() -> Result<(), String>
+    {
         let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
         let candidate_slot = Arc::new(Mutex::new(EnrollmentCandidateSlot::default()));
 
@@ -1596,13 +1644,11 @@ mod tests {
             Zeroizing::new(TOKEN_A.to_string()),
         );
         assert_eq!(res.err().map(|e| e.code), Some("enrollment_cancelled"));
-        assert!(
-            candidate_slot
-                .lock()
-                .map_err(|e| e.to_string())?
-                .candidate
-                .is_none()
-        );
+        assert!(candidate_slot
+            .lock()
+            .map_err(|e| e.to_string())?
+            .candidate
+            .is_none());
         Ok(())
     }
 
@@ -1681,7 +1727,8 @@ mod tests {
     }
 
     #[test]
-    fn open_vault_lease_verifies_guild_access_and_rotate_verifies_new_token() -> Result<(), String> {
+    fn open_vault_lease_verifies_guild_access_and_rotate_verifies_new_token() -> Result<(), String>
+    {
         let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
         let leases = Mutex::new(LeaseManager::new());
         let vault = registry

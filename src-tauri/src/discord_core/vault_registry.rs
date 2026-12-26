@@ -14,9 +14,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -528,8 +528,8 @@ impl IndexStore for FileIndexStore {
             Err(err) => return Err(VaultError::Io(err.to_string())),
         };
 
-        let index: VaultIndex =
-            serde_json::from_slice(&bytes).map_err(|err| VaultError::Serialization(err.to_string()))?;
+        let index: VaultIndex = serde_json::from_slice(&bytes)
+            .map_err(|err| VaultError::Serialization(err.to_string()))?;
         validate_index(&index)?;
         Ok(index)
     }
@@ -544,8 +544,8 @@ pub fn write_index_atomic(config_dir: &Path, index: &VaultIndex) -> Result<(), V
     validate_index(index)?;
     fs::create_dir_all(config_dir).map_err(|err| VaultError::Io(err.to_string()))?;
 
-    let mut payload =
-        serde_json::to_vec_pretty(index).map_err(|err| VaultError::Serialization(err.to_string()))?;
+    let mut payload = serde_json::to_vec_pretty(index)
+        .map_err(|err| VaultError::Serialization(err.to_string()))?;
     payload.push(b'\n');
 
     let target_path = config_dir.join(VAULTS_FILENAME);
@@ -644,7 +644,10 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
     }
 
     /// Looks up an enrolled vault by its unique `guild_id`.
-    pub fn find_by_guild_id(&self, guild_id: &Snowflake) -> Result<Option<ServerVault>, VaultError> {
+    pub fn find_by_guild_id(
+        &self,
+        guild_id: &Snowflake,
+    ) -> Result<Option<ServerVault>, VaultError> {
         let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let index = self.index_store.load()?;
         Ok(index.vaults.into_iter().find(|v| &v.guild_id == guild_id))
@@ -965,7 +968,9 @@ mod tests {
             st.set_calls += 1;
             st.events.push(format!("keyring:set:{account}"));
             if st.fail_set_on_call == Some(st.set_calls) {
-                return Err(KeyringError::Backend("simulated rollback failure".to_string()));
+                return Err(KeyringError::Backend(
+                    "simulated rollback failure".to_string(),
+                ));
             }
             if let Some(err) = st.set_error.clone() {
                 return Err(err);
@@ -1073,7 +1078,8 @@ mod tests {
     }
 
     #[test]
-    fn snowflake_preserves_u64_precision_and_rejects_numbers() -> Result<(), Box<dyn std::error::Error>> {
+    fn snowflake_preserves_u64_precision_and_rejects_numbers(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let max = Snowflake::parse(GUILD_A)?;
         assert_eq!(max.as_u64()?, u64::MAX);
         assert_eq!(max.as_str(), "18446744073709551615");
@@ -1114,10 +1120,12 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_list_performs_zero_keyring_or_disk_writes() -> Result<(), Box<dyn std::error::Error>> {
+    fn cold_start_list_performs_zero_keyring_or_disk_writes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("cold-start")?;
         let state = Arc::new(Mutex::new(MockState::default()));
-        let registry = VaultRegistry::new(tmp.path().to_path_buf(), MockKeyring::new(state.clone()));
+        let registry =
+            VaultRegistry::new(tmp.path().to_path_buf(), MockKeyring::new(state.clone()));
 
         let vaults = registry.list_vaults()?;
         assert!(vaults.is_empty());
@@ -1148,8 +1156,8 @@ mod tests {
     }
 
     #[test]
-    fn enroll_is_keyring_first_and_never_writes_secrets_to_vaults_json()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn enroll_is_keyring_first_and_never_writes_secrets_to_vaults_json(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("enroll-canary")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = VaultRegistry::with_stores(
@@ -1166,14 +1174,20 @@ mod tests {
         )?)?;
 
         assert_eq!(enrolled.guild_id.as_str(), GUILD_A);
-        assert_eq!(enrolled.harvest_folder_name, format!("alpha-gaming_{GUILD_A}"));
+        assert_eq!(
+            enrolled.harvest_folder_name,
+            format!("alpha-gaming_{GUILD_A}")
+        );
         assert_eq!(enrolled.credential_status, CredentialStatus::Present);
 
         // Verify strict Keyring-first ordering.
         let st = state.lock().map_err(|e| e.to_string())?;
         assert_eq!(
             st.events,
-            vec!["keyring:set:vault:ctx-alpha".to_string(), "index:save".to_string()]
+            vec![
+                "keyring:set:vault:ctx-alpha".to_string(),
+                "index:save".to_string()
+            ]
         );
         assert_eq!(
             st.secrets.get("vault:ctx-alpha").map(String::as_str),
@@ -1190,7 +1204,8 @@ mod tests {
     }
 
     #[test]
-    fn enroll_rolls_back_keyring_when_index_write_fails() -> Result<(), Box<dyn std::error::Error>> {
+    fn enroll_rolls_back_keyring_when_index_write_fails() -> Result<(), Box<dyn std::error::Error>>
+    {
         let tmp = TempDir::new("enroll-rollback")?;
         let state = Arc::new(Mutex::new(MockState {
             always_fail_save: true,
@@ -1224,8 +1239,8 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_guild_enrollment_is_rejected_before_any_writes()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn duplicate_guild_enrollment_is_rejected_before_any_writes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("dup-guild")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = VaultRegistry::with_stores(
@@ -1267,8 +1282,8 @@ mod tests {
     }
 
     #[test]
-    fn forget_is_keyring_first_and_preserves_harvested_disk_archives()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn forget_is_keyring_first_and_preserves_harvested_disk_archives(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("forget-preserve")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = VaultRegistry::with_stores(
@@ -1308,14 +1323,17 @@ mod tests {
         assert!(st.secrets.is_empty());
         assert_eq!(
             st.events,
-            vec!["keyring:delete:vault:ctx-forget".to_string(), "index:save".to_string()]
+            vec![
+                "keyring:delete:vault:ctx-forget".to_string(),
+                "index:save".to_string()
+            ]
         );
         Ok(())
     }
 
     #[test]
-    fn forget_fault_injection_stops_on_keyring_error_and_marks_missing_on_index_error()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn forget_fault_injection_stops_on_keyring_error_and_marks_missing_on_index_error(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("forget-faults")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = VaultRegistry::with_stores(
@@ -1359,16 +1377,22 @@ mod tests {
 
         let vaults = registry.list_vaults()?;
         assert_eq!(vaults.len(), 1);
-        assert_eq!(vaults[0].credential_status, CredentialStatus::CredentialMissing);
+        assert_eq!(
+            vaults[0].credential_status,
+            CredentialStatus::CredentialMissing
+        );
 
         let st = state.lock().map_err(|e| e.to_string())?;
-        assert!(st.secrets.is_empty(), "0 secrets must remain after Keyring-first forget");
+        assert!(
+            st.secrets.is_empty(),
+            "0 secrets must remain after Keyring-first forget"
+        );
         Ok(())
     }
 
     #[test]
-    fn rotate_token_verifies_guild_id_and_preserves_locked_folders()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn rotate_token_verifies_guild_id_and_preserves_locked_folders(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("rotate")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = VaultRegistry::with_stores(
@@ -1417,8 +1441,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_index_rejects_bad_schema_and_unsafe_folder_names()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn validate_index_rejects_bad_schema_and_unsafe_folder_names(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let bad_schema = VaultIndex {
             schema_version: 99,
             vaults: Vec::new(),
@@ -1485,8 +1509,8 @@ mod tests {
     }
 
     #[test]
-    fn rotate_token_restores_previous_keyring_secret_on_index_save_failure()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn rotate_token_restores_previous_keyring_secret_on_index_save_failure(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("rotate-rollback")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = VaultRegistry::with_stores(
@@ -1552,8 +1576,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_dir_path_rejects_relative_and_parent_traversal_paths()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn validate_dir_path_rejects_relative_and_parent_traversal_paths(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         assert!(matches!(
             validate_dir_path("harvest_base_dir", Path::new("relative/media")),
             Err(VaultError::InvalidDirectory {
@@ -1572,8 +1596,8 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_enroll_for_same_guild_leaves_zero_orphan_keyring_secrets()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn concurrent_enroll_for_same_guild_leaves_zero_orphan_keyring_secrets(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new("concurrent-enroll")?;
         let state = Arc::new(Mutex::new(MockState::default()));
         let registry = Arc::new(VaultRegistry::with_stores(

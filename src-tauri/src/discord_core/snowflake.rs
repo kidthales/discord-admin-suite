@@ -317,7 +317,7 @@ pub fn verify_channel_belongs_to_lease<T: HttpTransport, C: Clock>(
 ///
 /// Callers performing full scans should prefer [`paginate_channel_messages`], which verifies
 /// `channel.guild_id == lease.guild_id` first.
-pub fn fetch_channel_messages_page<T: HttpTransport, C: Clock>(
+fn fetch_channel_messages_page<T: HttpTransport, C: Clock>(
     client: &DiscordRestClient<T, C>,
     lease: &ContextLease,
     channel_id: &Snowflake,
@@ -416,8 +416,7 @@ pub fn paginate_channel_messages<T: HttpTransport, C: Clock, F: FnMut() -> bool>
     }
     lease.verify_epoch(req.expected_epoch)?;
 
-    let meta =
-        verify_channel_belongs_to_lease(client, lease, req.channel_id, req.expected_epoch)?;
+    let meta = verify_channel_belongs_to_lease(client, lease, req.channel_id, req.expected_epoch)?;
 
     let mut messages: Vec<DiscordMessage> = Vec::new();
     let mut cursor = req.before.clone();
@@ -705,7 +704,9 @@ mod tests {
 
         let sent = transport.requests();
         assert_eq!(sent.len(), 3);
-        assert!(sent[1].url.ends_with("/channels/222222222222222222/messages?limit=2"));
+        assert!(sent[1]
+            .url
+            .ends_with("/channels/222222222222222222/messages?limit=2"));
         assert!(sent[2]
             .url
             .ends_with("/channels/222222222222222222/messages?limit=2&before=400"));
@@ -748,7 +749,10 @@ mod tests {
                 200,
                 r#"{"id":"222222222222222222","guild_id":"111111111111114821","name":"general","type":0}"#,
             ),
-            json_response(200, &format!("[{},{}]", msg_json("500", ch), msg_json("300", ch))),
+            json_response(
+                200,
+                &format!("[{},{}]", msg_json("500", ch), msg_json("300", ch)),
+            ),
         ]);
         let client2 = DiscordRestClient::new(
             transport2,

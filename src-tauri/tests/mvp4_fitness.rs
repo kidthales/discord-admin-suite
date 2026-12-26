@@ -177,8 +177,8 @@ fn sf(raw: &str) -> Result<Snowflake, String> {
 }
 
 #[test]
-fn ephemeral_candidate_performs_zero_writes_and_canary_never_hits_vaults_json()
--> Result<(), Box<dyn std::error::Error>> {
+fn ephemeral_candidate_performs_zero_writes_and_canary_never_hits_vaults_json(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("canary")?;
     let state = Arc::new(Mutex::new(FaultState::default()));
     let registry = VaultRegistry::with_stores(
@@ -283,7 +283,10 @@ fn ephemeral_candidate_performs_zero_writes_and_canary_never_hits_vaults_json()
         1_700_000_000_456,
         &registry,
     );
-    assert!(matches!(dup_err, Err(OnboardingError::DuplicateGuild { .. })));
+    assert!(matches!(
+        dup_err,
+        Err(OnboardingError::DuplicateGuild { .. })
+    ));
     {
         let st = state.lock().map_err(|e| e.to_string())?;
         assert!(st.events.is_empty());
@@ -292,8 +295,8 @@ fn ephemeral_candidate_performs_zero_writes_and_canary_never_hits_vaults_json()
 }
 
 #[test]
-fn snowflake_string_precision_holds_across_onboarding_and_permissions_dtos()
--> Result<(), Box<dyn std::error::Error>> {
+fn snowflake_string_precision_holds_across_onboarding_and_permissions_dtos(
+) -> Result<(), Box<dyn std::error::Error>> {
     let guild_json = format!(r#"{{"id":"{GUILD_MAX}","name":"Max Snowflake"}}"#);
     let parsed_guild: CandidateGuild = serde_json::from_str(&guild_json)?;
     assert_eq!(parsed_guild.guild_id.as_str(), GUILD_MAX);
@@ -315,8 +318,8 @@ fn snowflake_string_precision_holds_across_onboarding_and_permissions_dtos()
 }
 
 #[test]
-fn keyring_first_forget_fault_injection_leaves_zero_secrets_on_index_failure()
--> Result<(), Box<dyn std::error::Error>> {
+fn keyring_first_forget_fault_injection_leaves_zero_secrets_on_index_failure(
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new("forget-fi")?;
     let state = Arc::new(Mutex::new(FaultState::default()));
     let registry = VaultRegistry::with_stores(
@@ -374,8 +377,8 @@ fn keyring_first_forget_fault_injection_leaves_zero_secrets_on_index_failure()
 }
 
 #[test]
-fn firewall_rejects_foreign_guild_in_permissions_and_non_allowlisted_enrollment_probe()
--> Result<(), Box<dyn std::error::Error>> {
+fn firewall_rejects_foreign_guild_in_permissions_and_non_allowlisted_enrollment_probe(
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut mgr = LeaseManager::new();
     let tmp = TempDir::new("fw")?;
     let state = Arc::new(Mutex::new(FaultState::default()));
