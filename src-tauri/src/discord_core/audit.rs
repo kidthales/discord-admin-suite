@@ -12,14 +12,24 @@
 use crate::discord_core::client::{
     AuthorizedRequest, ClientError, Clock, DiscordRestClient, HttpMethod, HttpTransport, MajorParam,
 };
+use crate::discord_core::harvester::unix_ms_to_utc;
 use crate::discord_core::lease::{ContextLease, FirewallViolation};
 use crate::discord_core::permissions::GuildChannel;
 use crate::discord_core::snowflake::{snowflake_to_timestamp_ms, SnowflakeError};
-use crate::discord_core::vault_registry::{Snowflake, VaultError};
+use crate::discord_core::vault_registry::{
+    slugify_guild_name, validate_dir_path, ServerVault, Snowflake, VaultError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, PathBuf};
 use thiserror::Error;
+use uuid::Uuid;
+
+/// Current on-disk schema version for provenance-stamped audit log JSON exports.
+pub const AUDIT_EXPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Default number of audit log entries requested per page.
 pub const DEFAULT_AUDIT_PAGE_LIMIT: u8 = 50;
@@ -435,6 +445,15 @@ pub enum AuditError {
 
     #[error("failed to parse Discord API response for route '{route}': {reason}")]
     InvalidResponse { route: String, reason: String },
+
+    #[error("audit export path escaped configured directory: '{path}'")]
+    PathEscape { path: String },
+
+    #[error("audit export I/O error: {0}")]
+    Io(String),
+
+    #[error("audit export serialization error: {0}")]
+    Serialization(String),
 }
 
 struct EntityIndex<'a> {
@@ -1056,6 +1075,303 @@ pub fn fetch_and_decode_audit_log<T: HttpTransport, C: Clock>(
         query.category,
         query.limit,
     )
+}
+
+/// Supported file formats for local provenance-stamped audit log exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditExportFormat {
+    Json,
+    Csv,
+}
+
+impl AuditExportFormat {
+    /// Lowercase file extension without a leading dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Csv => "csv",
+        }
+    }
+}
+
+/// Filter metadata recorded inside the audit export provenance envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditExportFilters {
+    #[serde(default)]
+    pub user_id: Option<Snowflake>,
+    #[serde(default)]
+    pub action_type: Option<u16>,
+    #[serde(default)]
+    pub category: Option<AuditActionCategory>,
+    #[serde(default)]
+    pub before: Option<Snowflake>,
+}
+
+/// Provenance-stamped JSON envelope written to `<per_vault_audit_dir>/audit_<guild_slug>_<guild_id>_<YYYYMMDD_HHMMSS>.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditExportEnvelope {
+    pub schema_version: u32,
+    pub exported_at: String,
+    pub context_id: String,
+    pub guild_id: Snowflake,
+    pub guild_name: String,
+    pub bot_app_id: Snowflake,
+    pub filters: AuditExportFilters,
+    pub entries: Vec<DecodedAuditEntry>,
+}
+
+/// Receipt returned after atomically writing a local audit log export file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditExportReceipt {
+    pub path: PathBuf,
+    pub format: AuditExportFormat,
+    pub entry_count: usize,
+    pub bytes_written: u64,
+    pub guild_id: Snowflake,
+    pub context_id: String,
+}
+
+/// Formats Unix milliseconds as an RFC-3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_iso_utc(unix_ms: u64) -> String {
+    let dt = unix_ms_to_utc(unix_ms);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+/// Formats Unix milliseconds as a compact filename timestamp (`YYYYMMDD_HHMMSS`).
+pub fn format_filename_utc(unix_ms: u64) -> String {
+    let dt = unix_ms_to_utc(unix_ms);
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+/// Resolves and jails the local export file path:
+/// `<per_vault_audit_dir>/audit_<guild_slug>_<guild_id>_<YYYYMMDD_HHMMSS>.{json,csv}`.
+pub fn build_audit_export_path(
+    vault: &ServerVault,
+    format: AuditExportFormat,
+    now_unix_ms: u64,
+) -> Result<PathBuf, AuditError> {
+    validate_dir_path("audit_export_dir", &vault.audit_export_dir)?;
+    let guild_slug = slugify_guild_name(&vault.guild_name);
+    let stamp = format_filename_utc(now_unix_ms);
+    let filename = format!(
+        "audit_{}_{}_{}.{}",
+        guild_slug,
+        vault.guild_id.as_str(),
+        stamp,
+        format.extension()
+    );
+    let candidate = vault.audit_export_dir.join(filename);
+
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || !candidate.starts_with(&vault.audit_export_dir)
+    {
+        return Err(AuditError::PathEscape {
+            path: candidate.display().to_string(),
+        });
+    }
+
+    Ok(candidate)
+}
+
+/// Neutralizes CSV/spreadsheet formula injection by prefixing cells beginning with `=`, `+`, `-`,
+/// `@`, tab (`\t`), or carriage return (`\r`) (including after leading whitespace) with a single
+/// quote (`'`).
+pub fn sanitize_csv_cell(raw: &str) -> String {
+    let leading_dangerous = raw.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || raw
+            .trim_start()
+            .starts_with(['=', '+', '-', '@']);
+    if leading_dangerous {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Formula-sanitizes and RFC-4180-escapes a single CSV field.
+pub fn escape_csv_field(raw: &str) -> String {
+    let safe = sanitize_csv_cell(raw);
+    if safe.contains([',', '"', '\n', '\r']) {
+        let doubled = safe.replace('"', "\"\"");
+        format!("\"{doubled}\"")
+    } else {
+        safe
+    }
+}
+
+/// Renders an `AuditExportEnvelope` as RFC-4180 CSV (`\r\n` line endings) with explicit
+/// `guild_id` and `guild_name` columns and formula-injection neutralization on every cell.
+pub fn render_audit_export_csv(envelope: &AuditExportEnvelope) -> String {
+    const HEADER: &str = "guild_id,guild_name,entry_id,timestamp_utc,action_type,action_label,category,actor_id,actor_name,target_id,target_name,channel_id,channel_name,summary,reason,changes";
+    let mut out = String::from(HEADER);
+    out.push_str("\r\n");
+
+    let guild_id = envelope.guild_id.as_str();
+    let guild_name = envelope.guild_name.as_str();
+
+    for entry in &envelope.entries {
+        let timestamp_utc = format_iso_utc(entry.timestamp_ms);
+        let action_type_str = entry.action_type.to_string();
+        let actor_id = entry
+            .actor
+            .as_ref()
+            .and_then(|a| a.id.as_deref())
+            .unwrap_or("");
+        let actor_name = entry
+            .actor
+            .as_ref()
+            .map(|a| a.display_name.as_str())
+            .unwrap_or("");
+        let target_id = entry
+            .target
+            .as_ref()
+            .and_then(|t| t.id.as_deref())
+            .unwrap_or("");
+        let target_name = entry
+            .target
+            .as_ref()
+            .map(|t| t.display_name.as_str())
+            .unwrap_or("");
+        let channel_id = entry
+            .channel
+            .as_ref()
+            .and_then(|c| c.id.as_deref())
+            .unwrap_or("");
+        let channel_name = entry
+            .channel
+            .as_ref()
+            .map(|c| c.display_name.as_str())
+            .unwrap_or("");
+        let reason = entry.reason.as_deref().unwrap_or("");
+        let changes_joined = entry
+            .changes
+            .iter()
+            .map(|c| c.summary.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+
+        let fields = [
+            guild_id,
+            guild_name,
+            entry.id.as_str(),
+            timestamp_utc.as_str(),
+            action_type_str.as_str(),
+            entry.action_label.as_str(),
+            entry.category.label(),
+            actor_id,
+            actor_name,
+            target_id,
+            target_name,
+            channel_id,
+            channel_name,
+            entry.summary.as_str(),
+            reason,
+            changes_joined.as_str(),
+        ];
+
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&escape_csv_field(field));
+        }
+        out.push_str("\r\n");
+    }
+
+    out
+}
+
+/// Validates lease ownership, guild isolation on every entry, builds a provenance envelope, and
+/// atomically writes a local JSON or formula-safe RFC-4180 CSV export under
+/// `<per_vault_audit_dir>`.
+pub fn export_audit_log(
+    lease: &ContextLease,
+    vault: &ServerVault,
+    expected_epoch: u64,
+    format: AuditExportFormat,
+    filters: AuditExportFilters,
+    entries: &[DecodedAuditEntry],
+    now_unix_ms: u64,
+) -> Result<AuditExportReceipt, AuditError> {
+    lease.verify_request(&vault.guild_id, expected_epoch)?;
+    if lease.context_id() != vault.context_id {
+        return Err(AuditError::Vault(VaultError::GuildMismatch {
+            context_id: vault.context_id.clone(),
+            expected: lease.context_id().to_string(),
+            actual: vault.context_id.clone(),
+        }));
+    }
+
+    for entry in entries {
+        lease.verify_guild(&entry.guild_id)?;
+    }
+
+    let target_path = build_audit_export_path(vault, format, now_unix_ms)?;
+    fs::create_dir_all(&vault.audit_export_dir).map_err(|err| AuditError::Io(err.to_string()))?;
+
+    let envelope = AuditExportEnvelope {
+        schema_version: AUDIT_EXPORT_SCHEMA_VERSION,
+        exported_at: format_iso_utc(now_unix_ms),
+        context_id: vault.context_id.clone(),
+        guild_id: vault.guild_id.clone(),
+        guild_name: vault.guild_name.clone(),
+        bot_app_id: vault.bot_app_id.clone(),
+        filters,
+        entries: entries.to_vec(),
+    };
+
+    let payload: Vec<u8> = match format {
+        AuditExportFormat::Json => {
+            let mut bytes = serde_json::to_vec_pretty(&envelope)
+                .map_err(|err| AuditError::Serialization(err.to_string()))?;
+            bytes.push(b'\n');
+            bytes
+        }
+        AuditExportFormat::Csv => render_audit_export_csv(&envelope).into_bytes(),
+    };
+
+    let bytes_written = payload.len() as u64;
+    let tmp_name = format!(
+        ".audit_export.tmp.{}.{}",
+        Uuid::new_v4(),
+        format.extension()
+    );
+    let tmp_path = vault.audit_export_dir.join(tmp_name);
+
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &target_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AuditError::Io(err.to_string()));
+    }
+
+    Ok(AuditExportReceipt {
+        path: target_path,
+        format,
+        entry_count: entries.len(),
+        bytes_written,
+        guild_id: vault.guild_id.clone(),
+        context_id: vault.context_id.clone(),
+    })
 }
 
 #[cfg(test)]

@@ -303,3 +303,158 @@ export function fetchGuildChannelTree(
     expectedEpoch,
   });
 }
+
+export type AuditActionCategory =
+  | "all"
+  | "messages_and_pins"
+  | "members_and_bans"
+  | "roles_and_permissions"
+  | "channels_and_threads"
+  | "bots_and_webhooks"
+  | "other";
+
+export type ResolvedEntityKind =
+  | "user"
+  | "webhook"
+  | "thread"
+  | "channel"
+  | "role"
+  | "message"
+  | "guild"
+  | "unknown";
+
+export interface ResolvedEntity {
+  id: string | null;
+  kind: ResolvedEntityKind;
+  display_name: string;
+  is_bot: boolean;
+}
+
+export type AuditDiffValue =
+  | { kind: "none" }
+  | { kind: "text"; value: string }
+  | { kind: "bool"; value: boolean }
+  | { kind: "integer"; value: number }
+  | { kind: "unsigned"; value: number }
+  | { kind: "float"; value: number }
+  | { kind: "permission_bitmask"; raw: string }
+  | { kind: "color_hex"; value: string }
+  | {
+      kind: "entity_ref";
+      id: string;
+      display_name: string;
+      entity_kind: ResolvedEntityKind;
+    }
+  | { kind: "list"; items: string[] }
+  | { kind: "json"; value: string };
+
+export interface AuditChangeDiff {
+  key: string;
+  label: string;
+  old_value: AuditDiffValue;
+  new_value: AuditDiffValue;
+  summary: string;
+}
+
+export interface AuditActorOption {
+  id: string;
+  display_name: string;
+  username: string;
+  is_bot: boolean;
+}
+
+export interface DecodedAuditEntry {
+  id: string;
+  guild_id: string;
+  timestamp_ms: number;
+  action_type: number;
+  action_label: string;
+  category: AuditActionCategory;
+  actor: ResolvedEntity | null;
+  target: ResolvedEntity | null;
+  channel: ResolvedEntity | null;
+  summary: string;
+  reason: string | null;
+  message_id: string | null;
+  count: number | null;
+  changes: AuditChangeDiff[];
+}
+
+export interface DecodedAuditLogPage {
+  guild_id: string;
+  entries: DecodedAuditEntry[];
+  actors: AuditActorOption[];
+  next_before: string | null;
+  has_more: boolean;
+}
+
+export type AuditExportFormat = "json" | "csv";
+
+export interface AuditExportFilters {
+  user_id?: string | null;
+  action_type?: number | null;
+  category?: AuditActionCategory | null;
+  before?: string | null;
+}
+
+export interface AuditExportEnvelope {
+  schema_version: number;
+  exported_at: string;
+  context_id: string;
+  guild_id: string;
+  guild_name: string;
+  bot_app_id: string;
+  filters: AuditExportFilters;
+  entries: DecodedAuditEntry[];
+}
+
+export interface AuditExportReceipt {
+  path: string;
+  format: AuditExportFormat;
+  entry_count: number;
+  bytes_written: number;
+  guild_id: string;
+  context_id: string;
+}
+
+export interface FetchAuditLogParams {
+  expected_epoch: number;
+  user_id?: string | null;
+  action_type?: number | null;
+  category?: AuditActionCategory | null;
+  before?: string | null;
+  limit?: number | null;
+  guild_channels?: GuildChannel[] | null;
+}
+
+export interface ExportAuditLogParams {
+  expected_epoch: number;
+  format: AuditExportFormat;
+  filters: AuditExportFilters;
+  entries: DecodedAuditEntry[];
+}
+
+export function fetchAuditLog(
+  params: FetchAuditLogParams
+): Promise<DecodedAuditLogPage> {
+  return invoke<DecodedAuditLogPage>("fetch_audit_log", {
+    expectedEpoch: params.expected_epoch,
+    userId: params.user_id ?? null,
+    actionType: params.action_type ?? null,
+    category: params.category ?? null,
+    before: params.before ?? null,
+    limit: params.limit ?? null,
+    guildChannels: params.guild_channels ?? null,
+  });
+}
+
+export function exportAuditLog(
+  params: ExportAuditLogParams
+): Promise<AuditExportReceipt> {
+  return invoke<AuditExportReceipt>("export_audit_log", {
+    expectedEpoch: params.expected_epoch,
+    format: params.format,
+    filters: params.filters,
+    entries: params.entries,
+  });
+}
