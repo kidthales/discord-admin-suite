@@ -2,6 +2,8 @@ import {
   clearEnrollmentCandidate,
   closeVaultLease,
   confirmEnrollmentGuild,
+  exportAuditLog,
+  fetchAuditLog,
   fetchGuildChannelTree,
   forgetVault,
   listVaults,
@@ -16,6 +18,11 @@ import {
   validateTokenShape,
   verifyEnrollmentCandidate,
   type AppInfo,
+  type AuditActionCategory,
+  type AuditActorOption,
+  type AuditExportFormat,
+  type AuditExportReceipt,
+  type DecodedAuditEntry,
   type EnrollmentCandidateSnapshot,
   type GuildChannelTree,
   type IpcError,
@@ -23,6 +30,10 @@ import {
   type LeaseSnapshot,
   type ServerVault,
 } from "./ipc";
+import {
+  filterAuditEntries,
+  flattenChannelTreeChannels,
+} from "./audit";
 import { guildLast4 } from "./accent";
 import {
   MAX_AUDIT_LOG_REASON_LENGTH,
@@ -125,6 +136,22 @@ class StudioState {
   executionMode = $state<ExecutionMode>("download_then_purge");
   executionJob = $state<ExecutionJobState | null>(null);
   executionBusy = $state(false);
+
+  // Lease-scoped Audit Log tab state (wiped completely on Close Safe).
+  workspaceTab = $state<"channels" | "audit_log">("channels");
+  auditEntries = $state<DecodedAuditEntry[]>([]);
+  auditActors = $state<AuditActorOption[]>([]);
+  auditSelectedCategory = $state<AuditActionCategory>("all");
+  auditSelectedActorId = $state("");
+  auditNextBefore = $state<string | null>(null);
+  auditHasMore = $state(false);
+  auditLoading = $state(false);
+  auditLoadingMore = $state(false);
+  auditError = $state<IpcError | null>(null);
+  auditLoaded = $state(false);
+  auditExporting = $state(false);
+  auditExportReceipt = $state<AuditExportReceipt | null>(null);
+  auditExportError = $state<IpcError | null>(null);
 
   statusLabel = $derived(
     this.activeView === "hallway" ? "Vault Hallway" : "Workbench"
@@ -256,6 +283,217 @@ class StudioState {
     this.executionMode = "download_then_purge";
     this.executionJob = null;
     this.executionBusy = false;
+    this.workspaceTab = "channels";
+    this.auditEntries = [];
+    this.auditActors = [];
+    this.auditSelectedCategory = "all";
+    this.auditSelectedActorId = "";
+    this.auditNextBefore = null;
+    this.auditHasMore = false;
+    this.auditLoading = false;
+    this.auditLoadingMore = false;
+    this.auditError = null;
+    this.auditLoaded = false;
+    this.auditExporting = false;
+    this.auditExportReceipt = null;
+    this.auditExportError = null;
+  }
+
+  // ---- Lease-Scoped Audit Log Tab ----
+
+  setWorkspaceTab(tab: "channels" | "audit_log"): void {
+    this.workspaceTab = tab;
+    if (
+      tab === "audit_log" &&
+      this.activeLease &&
+      !this.auditLoaded &&
+      !this.auditLoading
+    ) {
+      void this.loadAuditLog();
+    }
+  }
+
+  async loadAuditLog(options?: { append?: boolean }): Promise<boolean> {
+    const lease = this.activeLease;
+    if (!lease) return false;
+    const append = options?.append === true;
+    const expectedEpoch = lease.lease_epoch;
+    const expectedGuildId = lease.guild_id;
+
+    if (append) {
+      if (!this.auditHasMore || !this.auditNextBefore || this.auditLoadingMore) {
+        return false;
+      }
+      this.auditLoadingMore = true;
+    } else {
+      this.auditLoading = true;
+      this.auditExportReceipt = null;
+      this.auditExportError = null;
+    }
+    this.auditError = null;
+
+    try {
+      const page = await fetchAuditLog({
+        expected_epoch: expectedEpoch,
+        user_id: this.auditSelectedActorId || null,
+        category:
+          this.auditSelectedCategory === "all"
+            ? null
+            : this.auditSelectedCategory,
+        before: append ? this.auditNextBefore : null,
+        guild_channels: flattenChannelTreeChannels(this.channelTree),
+      });
+
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId ||
+        page.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+
+      if (append) {
+        const seenIds = new Set(this.auditEntries.map((e) => e.id));
+        const mergedEntries = [...this.auditEntries];
+        for (const entry of page.entries) {
+          if (!seenIds.has(entry.id)) {
+            seenIds.add(entry.id);
+            mergedEntries.push(entry);
+          }
+        }
+        this.auditEntries = mergedEntries;
+
+        const actorMap = new Map(this.auditActors.map((a) => [a.id, a]));
+        for (const actor of page.actors) {
+          actorMap.set(actor.id, actor);
+        }
+        this.auditActors = Array.from(actorMap.values()).sort((a, b) =>
+          a.display_name.localeCompare(b.display_name)
+        );
+      } else {
+        this.auditEntries = page.entries;
+        this.auditActors = page.actors;
+      }
+
+      this.auditNextBefore = page.next_before;
+      this.auditHasMore = page.has_more;
+      this.auditLoaded = true;
+      return true;
+    } catch (err) {
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.auditError = ipcErr;
+      return false;
+    } finally {
+      if (
+        this.activeLease &&
+        this.activeLease.lease_epoch === expectedEpoch &&
+        this.activeLease.guild_id === expectedGuildId
+      ) {
+        if (append) {
+          this.auditLoadingMore = false;
+        } else {
+          this.auditLoading = false;
+        }
+      }
+    }
+  }
+
+  async setAuditCategory(category: AuditActionCategory): Promise<boolean> {
+    this.auditSelectedCategory = category;
+    this.auditNextBefore = null;
+    this.auditHasMore = false;
+    return this.loadAuditLog({ append: false });
+  }
+
+  async setAuditActor(actorId: string): Promise<boolean> {
+    this.auditSelectedActorId = actorId;
+    this.auditNextBefore = null;
+    this.auditHasMore = false;
+    return this.loadAuditLog({ append: false });
+  }
+
+  async loadMoreAuditLog(): Promise<boolean> {
+    return this.loadAuditLog({ append: true });
+  }
+
+  async exportAuditLogAs(
+    format: AuditExportFormat
+  ): Promise<AuditExportReceipt | null> {
+    const lease = this.activeLease;
+    if (!lease || this.auditExporting) return null;
+    const expectedEpoch = lease.lease_epoch;
+    const expectedGuildId = lease.guild_id;
+
+    const entriesToExport = filterAuditEntries(
+      this.auditEntries,
+      this.auditSelectedCategory,
+      this.auditSelectedActorId
+    );
+    if (entriesToExport.length === 0) return null;
+
+    this.auditExporting = true;
+    this.auditExportReceipt = null;
+    this.auditExportError = null;
+
+    try {
+      const receipt = await exportAuditLog({
+        expected_epoch: expectedEpoch,
+        format,
+        filters: {
+          user_id: this.auditSelectedActorId || null,
+          category:
+            this.auditSelectedCategory === "all"
+              ? null
+              : this.auditSelectedCategory,
+          before: null,
+        },
+        entries: entriesToExport,
+      });
+
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId ||
+        receipt.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return null;
+      }
+
+      this.auditExportReceipt = receipt;
+      return receipt;
+    } catch (err) {
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return null;
+      }
+      const ipcErr = normalizeIpcError(err);
+      this.auditExportError = ipcErr;
+      return null;
+    } finally {
+      if (
+        this.activeLease &&
+        this.activeLease.lease_epoch === expectedEpoch &&
+        this.activeLease.guild_id === expectedGuildId
+      ) {
+        this.auditExporting = false;
+      }
+    }
   }
 
   // ---- Execution & Confirmation Modal (MVP 4) ----

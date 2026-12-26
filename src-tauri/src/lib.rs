@@ -1,5 +1,10 @@
 pub mod discord_core;
 
+use discord_core::audit::{
+    self, AuditActionCategory, AuditError, AuditExportFilters, AuditExportFormat,
+    AuditExportReceipt, AuditLogQuery, DecodedAuditEntry, DecodedAuditLogPage,
+    DEFAULT_AUDIT_PAGE_LIMIT,
+};
 use discord_core::client::{
     AuthorizedRequest, ClientError, Clock, DiscordRestClient, GovernorConfig, HttpMethod,
     HttpTransport, MajorParam, ReqwestTransport, SystemClock,
@@ -234,6 +239,26 @@ impl From<PurgerError> for IpcError {
                 Self::new("phase1_barrier_aborted", err.to_string())
             }
             PurgerError::Snowflake(_) => Self::new("invalid_snowflake", err.to_string()),
+        }
+    }
+}
+
+impl From<AuditError> for IpcError {
+    fn from(err: AuditError) -> Self {
+        match err {
+            AuditError::Firewall(violation) => Self::from(violation),
+            AuditError::Client(client_err) => Self::from(client_err),
+            AuditError::Vault(vault_err) => Self::from(vault_err),
+            AuditError::Snowflake(_) => Self::new("invalid_snowflake", err.to_string()),
+            AuditError::InvalidPageSize { .. } => Self::new("invalid_page_size", err.to_string()),
+            AuditError::PathEscape { .. } => Self::new("path_escape", err.to_string()),
+            AuditError::HttpStatus { status: 401 | 403, .. } => {
+                Self::new("access_lost", err.to_string())
+            }
+            AuditError::HttpStatus { .. } => Self::new("discord_error", err.to_string()),
+            AuditError::InvalidResponse { .. } => Self::new("invalid_response", err.to_string()),
+            AuditError::Io(_) => Self::new("io_error", err.to_string()),
+            AuditError::Serialization(_) => Self::new("serialization_error", err.to_string()),
         }
     }
 }
@@ -1286,6 +1311,88 @@ async fn resume_active_purge(
     .map_err(IpcError::task_join)?
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn fetch_audit_log(
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+    user_id: Option<String>,
+    action_type: Option<u16>,
+    category: Option<AuditActionCategory>,
+    before: Option<String>,
+    limit: Option<u8>,
+    guild_channels: Option<Vec<GuildChannel>>,
+) -> Result<DecodedAuditLogPage, IpcError> {
+    let leases = Arc::clone(&state.leases);
+    let client = Arc::clone(&state.discord_client);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed_user_id = user_id
+            .filter(|s| !s.is_empty())
+            .map(Snowflake::parse)
+            .transpose()
+            .map_err(IpcError::from)?;
+        let parsed_before = before
+            .filter(|s| !s.is_empty())
+            .map(Snowflake::parse)
+            .transpose()
+            .map_err(IpcError::from)?;
+        let channels = guild_channels.unwrap_or_default();
+
+        let lease = {
+            let guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            guard.active_lease_arc().map_err(IpcError::from)?
+        };
+
+        let mut query = AuditLogQuery::new(lease.guild_id().clone(), expected_epoch);
+        query.user_id = parsed_user_id;
+        query.action_type = action_type;
+        query.category = category;
+        query.before = parsed_before;
+        query.limit = limit.unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT);
+
+        audit::fetch_and_decode_audit_log(&client, &lease, &query, &channels).map_err(IpcError::from)
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[tauri::command]
+async fn export_audit_log(
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+    format: AuditExportFormat,
+    filters: AuditExportFilters,
+    entries: Vec<DecodedAuditEntry>,
+) -> Result<AuditExportReceipt, IpcError> {
+    let registry = Arc::clone(&state.registry);
+    let leases = Arc::clone(&state.leases);
+    tauri::async_runtime::spawn_blocking(move || {
+        let lease = {
+            let guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            guard.active_lease_arc().map_err(IpcError::from)?
+        };
+        let vault = registry
+            .get_vault(lease.context_id())
+            .map_err(IpcError::from)?;
+        audit::export_audit_log(
+            &lease,
+            &vault,
+            expected_epoch,
+            format,
+            filters,
+            &entries,
+            current_unix_ms(),
+        )
+        .map_err(IpcError::from)
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let result = tauri::Builder::default()
@@ -1332,6 +1439,8 @@ pub fn run() {
             execute_channel_purge,
             pause_active_purge,
             resume_active_purge,
+            fetch_audit_log,
+            export_audit_log,
         ])
         .run(tauri::generate_context!());
 

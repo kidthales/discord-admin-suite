@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 
+pub mod audit;
 pub mod client;
 pub mod filter;
 pub mod harvester;

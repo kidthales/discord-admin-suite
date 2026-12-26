@@ -270,17 +270,17 @@ impl CdnTransport for ReqwestCdnTransport {
 
 /// Decomposed UTC civil date-time components computed without external datetime crates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UtcDateTime {
-    year: i64,
-    month: u32,
-    day: u32,
-    hour: u32,
-    minute: u32,
-    second: u32,
+pub(crate) struct UtcDateTime {
+    pub(crate) year: i64,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+    pub(crate) second: u32,
 }
 
 /// Converts Unix milliseconds into UTC civil components using Howard Hinnant's algorithm.
-fn unix_ms_to_utc(unix_ms: u64) -> UtcDateTime {
+pub(crate) fn unix_ms_to_utc(unix_ms: u64) -> UtcDateTime {
     let total_secs = (unix_ms / 1_000) as i64;
     let days = total_secs.div_euclid(86_400);
     let secs_of_day = total_secs.rem_euclid(86_400) as u32;
