@@ -131,6 +131,24 @@ export type LeaseScopedEventPayload =
       guild_id: string;
       context_id?: string;
       bot_username: string;
+    }
+  | {
+      kind: "execution_progress";
+      lease_epoch: number;
+      guild_id: string;
+      context_id?: string;
+      phase:
+        | "downloading"
+        | "purging"
+        | "paused"
+        | "draining"
+        | "completed"
+        | "cancelled";
+      downloaded_messages: number;
+      purged_messages: number;
+      failed_messages: number;
+      downloaded_attachments: number;
+      message?: string;
     };
 
 export type MessageContentIntentStatus = "verified" | "limited" | "missing";

@@ -10,6 +10,7 @@ import {
   probeKeyring,
   recheckEnrollmentIntent,
   refreshEnrollmentGuilds,
+  requestLeaseCancel,
   rotateVaultToken,
   updateVaultFolders,
   validateTokenShape,
@@ -22,6 +23,15 @@ import {
   type LeaseSnapshot,
   type ServerVault,
 } from "./ipc";
+import { guildLast4 } from "./accent";
+import {
+  MAX_AUDIT_LOG_REASON_LENGTH,
+  getExecutionModeOption,
+  isExecutionModeDestructive,
+  isUnlockPhraseValid,
+  type ExecutionJobState,
+  type ExecutionMode,
+} from "./execution";
 import {
   createDefaultWorkbenchFilters,
   filterPreviewMessages,
@@ -109,6 +119,12 @@ class StudioState {
   workspaceClosing = $state(false);
   workspaceError = $state<IpcError | null>(null);
   staleEventCount = $state(0);
+
+  // Execution & Confirmation Modal state (MVP 4, wiped on Close Safe).
+  executionModalOpen = $state(false);
+  executionMode = $state<ExecutionMode>("download_then_purge");
+  executionJob = $state<ExecutionJobState | null>(null);
+  executionBusy = $state(false);
 
   statusLabel = $derived(
     this.activeView === "hallway" ? "Vault Hallway" : "Workbench"
@@ -236,6 +252,237 @@ class StudioState {
     this.workspaceClosing = false;
     this.workspaceError = null;
     this.staleEventCount = 0;
+    this.executionModalOpen = false;
+    this.executionMode = "download_then_purge";
+    this.executionJob = null;
+    this.executionBusy = false;
+  }
+
+  // ---- Execution & Confirmation Modal (MVP 4) ----
+
+  openExecutionModal(initialMode?: ExecutionMode): void {
+    if (!this.activeLease) return;
+    if (initialMode) {
+      this.executionMode = initialMode;
+    }
+    this.executionModalOpen = true;
+    this.workspaceError = null;
+  }
+
+  closeExecutionModal(): void {
+    const job = this.executionJob;
+    if (
+      job &&
+      (job.phase === "downloading" ||
+        job.phase === "purging" ||
+        job.phase === "paused" ||
+        job.phase === "draining")
+    ) {
+      return;
+    }
+    this.executionModalOpen = false;
+    if (job && (job.phase === "completed" || job.phase === "cancelled")) {
+      this.executionJob = null;
+    }
+  }
+
+  setExecutionMode(mode: ExecutionMode): void {
+    this.executionMode = mode;
+  }
+
+  startExecution(params: {
+    mode: ExecutionMode;
+    channelId: string;
+    channelName: string;
+    confirmText: string;
+    auditLogReason: string;
+    messages: readonly MessagePreviewItem[];
+    sparedIds: readonly string[];
+    protectPinned: boolean;
+  }): boolean {
+    const lease = this.activeLease;
+    if (!lease) {
+      this.workspaceError = {
+        code: "no_active_lease",
+        message: "Open a server vault before starting an execution job.",
+      };
+      return false;
+    }
+    if (lease.active_operation !== null) {
+      this.workspaceError = {
+        code: "operation_already_active",
+        message: `Another operation (${lease.active_operation}) is already active.`,
+      };
+      return false;
+    }
+
+    if (
+      isExecutionModeDestructive(params.mode) &&
+      !isUnlockPhraseValid(
+        params.confirmText,
+        lease.guild_id,
+        params.channelName
+      )
+    ) {
+      this.workspaceError = {
+        code: "confirmation_mismatch",
+        message: `Type ${guildLast4(lease.guild_id)}/#${params.channelName.replace(/^#/, "")} to unlock this destructive action.`,
+      };
+      return false;
+    }
+
+    const sparedSet = new Set(params.sparedIds);
+    const targeted = params.messages.filter(
+      (m) => !isMessageSpared(m, sparedSet, params.protectPinned)
+    );
+    if (targeted.length === 0) {
+      this.workspaceError = {
+        code: "no_targeted_messages",
+        message: "At least one targeted message is required to execute.",
+      };
+      return false;
+    }
+
+    const totalAttachments = targeted.reduce(
+      (sum, msg) => sum + msg.attachments.length,
+      0
+    );
+    const option = getExecutionModeOption(params.mode);
+    const initialPhase: "downloading" | "purging" = option.downloads_media
+      ? "downloading"
+      : "purging";
+    const activeOp = option.downloads_media
+      ? "harvesting_media"
+      : "purging_messages";
+
+    this.workspaceError = null;
+    this.executionMode = params.mode;
+    this.executionModalOpen = true;
+    this.executionJob = {
+      mode: params.mode,
+      phase: initialPhase,
+      previous_phase: initialPhase,
+      target_channel_id: params.channelId,
+      target_channel_name: params.channelName.replace(/^#/, ""),
+      guild_id: lease.guild_id,
+      guild_name: this.activeVault?.guild_name ?? `Guild •${guildLast4(lease.guild_id)}`,
+      guild_last4: guildLast4(lease.guild_id),
+      lease_epoch: lease.lease_epoch,
+      audit_log_reason: params.auditLogReason
+        .trim()
+        .slice(0, MAX_AUDIT_LOG_REASON_LENGTH),
+      total_messages: targeted.length,
+      downloaded_messages: 0,
+      purged_messages: 0,
+      failed_messages: 0,
+      total_attachments: totalAttachments,
+      downloaded_attachments: 0,
+      paused: false,
+      cancel_requested: false,
+      status_message: option.downloads_media
+        ? "Phase 1: Downloading media attachments to locked archive folder…"
+        : "Purging targeted messages in Discord…",
+    };
+    this.activeLease = {
+      ...lease,
+      active_operation: activeOp,
+      cancel_requested: false,
+    };
+    return true;
+  }
+
+  pauseExecution(): void {
+    const job = this.executionJob;
+    if (!job || (job.phase !== "downloading" && job.phase !== "purging")) {
+      return;
+    }
+    this.executionJob = {
+      ...job,
+      previous_phase: job.phase,
+      phase: "paused",
+      paused: true,
+      status_message: "Paused. In-flight requests have settled.",
+    };
+  }
+
+  resumeExecution(): void {
+    const job = this.executionJob;
+    if (!job || job.phase !== "paused" || job.cancel_requested) return;
+    const resumed = job.previous_phase;
+    this.executionJob = {
+      ...job,
+      phase: resumed,
+      paused: false,
+      status_message:
+        resumed === "downloading"
+          ? "Phase 1: Resumed downloading media attachments…"
+          : "Phase 2: Resumed purging targeted messages…",
+    };
+    if (this.activeLease) {
+      this.activeLease = {
+        ...this.activeLease,
+        active_operation:
+          resumed === "downloading" ? "harvesting_media" : "purging_messages",
+      };
+    }
+  }
+
+  async cancelAndDrainExecution(): Promise<boolean> {
+    const lease = this.activeLease;
+    const job = this.executionJob;
+    if (!lease || !job) return false;
+    if (job.phase === "completed" || job.phase === "cancelled") return false;
+
+    this.executionBusy = true;
+    this.executionJob = {
+      ...job,
+      phase: "draining",
+      paused: false,
+      cancel_requested: true,
+      status_message:
+        "Cancel requested — draining in-flight requests safely before releasing the safe…",
+    };
+    this.activeLease = {
+      ...lease,
+      cancel_requested: true,
+    };
+
+    try {
+      await requestLeaseCancel(lease.lease_epoch);
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.workspaceError = ipcErr;
+      return false;
+    } finally {
+      this.executionBusy = false;
+    }
+  }
+
+  completeExecution(
+    status: "completed" | "cancelled",
+    statusMessage?: string | null
+  ): void {
+    const job = this.executionJob;
+    if (!job) return;
+    this.executionJob = {
+      ...job,
+      phase: status,
+      paused: false,
+      cancel_requested: status === "cancelled" ? true : job.cancel_requested,
+      status_message:
+        statusMessage ??
+        (status === "completed"
+          ? "Execution complete. Safe can now be closed."
+          : "Execution cancelled and drained. Safe can now be closed."),
+    };
+    if (this.activeLease) {
+      this.activeLease = {
+        ...this.activeLease,
+        active_operation: null,
+        cancel_requested: false,
+      };
+    }
   }
 
   async loadChannelTree(): Promise<boolean> {
@@ -449,6 +696,55 @@ class StudioState {
 
     if (event.kind === "bot_identity") {
       this.botUsername = event.bot_username;
+      return true;
+    }
+
+    if (event.kind === "execution_progress") {
+      const job = this.executionJob;
+      if (!job) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      if (job.lease_epoch !== lease.lease_epoch) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const nextPhase = event.phase;
+      const nextPrev =
+        nextPhase === "downloading" || nextPhase === "purging"
+          ? nextPhase
+          : job.previous_phase;
+      this.executionJob = {
+        ...job,
+        phase: nextPhase,
+        previous_phase: nextPrev,
+        downloaded_messages: event.downloaded_messages,
+        purged_messages: event.purged_messages,
+        failed_messages: event.failed_messages,
+        downloaded_attachments: event.downloaded_attachments,
+        paused: nextPhase === "paused",
+        cancel_requested:
+          nextPhase === "draining" || nextPhase === "cancelled"
+            ? true
+            : job.cancel_requested,
+        status_message: event.message ?? job.status_message,
+      };
+      if (nextPhase === "completed" || nextPhase === "cancelled") {
+        this.activeLease = {
+          ...lease,
+          active_operation: null,
+          cancel_requested: false,
+        };
+      } else {
+        const nextOp =
+          nextPhase === "purging" ? "purging_messages" : "harvesting_media";
+        this.activeLease = {
+          ...lease,
+          active_operation: nextOp,
+          cancel_requested:
+            nextPhase === "draining" ? true : lease.cancel_requested,
+        };
+      }
       return true;
     }
 

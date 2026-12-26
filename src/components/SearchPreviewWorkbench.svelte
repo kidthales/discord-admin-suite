@@ -1,5 +1,6 @@
 <script lang="ts">
   import { state as studio } from "../lib/state.svelte";
+  import ExecutionModal from "./ExecutionModal.svelte";
   import {
     AUTHOR_KIND_OPTIONS,
     DATE_PRESETS,
@@ -396,6 +397,15 @@
       >
         Include All Shown
       </button>
+      <button
+        type="button"
+        class="btn btn-compact btn-primary"
+        onclick={() => studio.openExecutionModal()}
+        disabled={summary.targeted_count === 0}
+        data-testid="open-execution-modal-btn"
+      >
+        Execute Action…
+      </button>
     </div>
   </section>
 
@@ -484,4 +494,6 @@
       {/each}
     </ul>
   {/if}
+
+  <ExecutionModal {target} messages={filteredMessages} />
 </div>
