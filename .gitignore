@@ -29,3 +29,4 @@ playwright/.cache
 # OS / Editor
 .DS_Store
 Thumbs.db
+.idea/
