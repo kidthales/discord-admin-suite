@@ -51,7 +51,15 @@
     summarizePreviewMessages(
       filteredMessages,
       studio.sparedMessageIds,
-      filters.protect_pinned
+      filters.protect_pinned,
+      Date.now(),
+      filters
+    )
+  );
+
+  const missingScanPermissions = $derived(
+    target.missingPermissions.filter(
+      (p) => p === "VIEW_CHANNEL" || p === "READ_MESSAGE_HISTORY" || p === "CONNECT"
     )
   );
 
@@ -102,15 +110,35 @@
         {/if}
       </p>
     </div>
-    <button
-      type="button"
-      class="btn btn-compact btn-secondary"
-      onclick={() => studio.resetWorkbenchFilters()}
-      data-testid="reset-filters-btn"
-    >
-      Reset Filters
-    </button>
+    <div class="workbench-header-actions">
+      <button
+        type="button"
+        class="btn btn-compact btn-primary"
+        onclick={() => void studio.scanChannel({ channelId: target.id })}
+        disabled={studio.scanLoading || studio.scanLoadingMore || missingScanPermissions.length > 0 || studio.isJobActive}
+        data-testid="scan-channel-btn"
+      >
+        {studio.scanLoading ? "Scanning…" : "Scan Channel"}
+      </button>
+      <button
+        type="button"
+        class="btn btn-compact btn-secondary"
+        onclick={() => studio.resetWorkbenchFilters()}
+        data-testid="reset-filters-btn"
+      >
+        Reset Filters
+      </button>
+    </div>
   </header>
+
+  {#if studio.scanError}
+    <div class="banner banner-error" role="alert" data-testid="scan-error-banner">
+      <p>
+        <strong>{studio.scanError.code}:</strong>
+        {studio.scanError.message}
+      </p>
+    </div>
+  {/if}
 
   {#if target.missingPermissions.length > 0}
     <p class="vault-recovery-note" role="status">
@@ -326,6 +354,58 @@
           />
         </label>
 
+        <label class="field">
+          <span>Keep newest N messages</span>
+          <input
+            type="number"
+            min="0"
+            step="1"
+            placeholder="0"
+            value={filters.keep_recent_n ?? ""}
+            oninput={(e) => {
+              const raw = (e.currentTarget as HTMLInputElement).value.trim();
+              const parsed = raw === "" ? null : Number.parseInt(raw, 10);
+              studio.updateWorkbenchFilters({
+                keep_recent_n: parsed !== null && !Number.isNaN(parsed) && parsed >= 0 ? parsed : null,
+              });
+            }}
+            data-testid="advanced-keep-recent-input"
+          />
+        </label>
+
+        <label class="field">
+          <span>Max total reactions</span>
+          <input
+            type="number"
+            min="0"
+            step="1"
+            placeholder="Any"
+            value={filters.max_total_reactions ?? ""}
+            oninput={(e) => {
+              const raw = (e.currentTarget as HTMLInputElement).value.trim();
+              const parsed = raw === "" ? null : Number.parseInt(raw, 10);
+              studio.updateWorkbenchFilters({
+                max_total_reactions: parsed !== null && !Number.isNaN(parsed) && parsed >= 0 ? parsed : null,
+              });
+            }}
+            data-testid="advanced-max-reactions-input"
+          />
+        </label>
+
+        <label class="field">
+          <span>Content regex</span>
+          <input
+            type="text"
+            placeholder="e.g. ^!bot|invoice-[0-9]+"
+            value={filters.content_regex}
+            oninput={(e) =>
+              studio.updateWorkbenchFilters({
+                content_regex: (e.currentTarget as HTMLInputElement).value,
+              })}
+            data-testid="advanced-content-regex-input"
+          />
+        </label>
+
         <div class="advanced-checkboxes">
           <label class="checkbox-label">
             <input
@@ -338,6 +418,19 @@
               data-testid="advanced-attachments-only"
             />
             <span>Attachments only</span>
+          </label>
+
+          <label class="checkbox-label">
+            <input
+              type="checkbox"
+              checked={filters.exclude_if_me_reacted}
+              onchange={(e) =>
+                studio.updateWorkbenchFilters({
+                  exclude_if_me_reacted: (e.currentTarget as HTMLInputElement).checked,
+                })}
+              data-testid="advanced-exclude-me-reacted"
+            />
+            <span>Spare if bot reacted</span>
           </label>
 
           <label class="checkbox-label">
@@ -493,6 +586,20 @@
         </li>
       {/each}
     </ul>
+
+    {#if !studio.scanExhausted && studio.scanNextBefore}
+      <div class="audit-pagination">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          onclick={() => void studio.loadMoreScanMessages(target.id)}
+          disabled={studio.scanLoadingMore || studio.scanLoading || studio.isJobActive}
+          data-testid="scan-load-more-btn"
+        >
+          {studio.scanLoadingMore ? "Loading older messages…" : "Load More"}
+        </button>
+      </div>
+    {/if}
   {/if}
 
   <ExecutionModal {target} messages={filteredMessages} />

@@ -208,7 +208,9 @@
 
             <time
               class="mono muted audit-timestamp"
-              datetime={new Date(entry.timestamp_ms).toISOString()}
+              datetime={Number.isFinite(entry.timestamp_ms)
+                ? new Date(entry.timestamp_ms).toISOString()
+                : undefined}
             >
               {formatAuditTimestamp(entry.timestamp_ms)}
             </time>

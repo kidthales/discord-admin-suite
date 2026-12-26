@@ -2,21 +2,22 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
   import { guildAccentColor, guildLast4 } from "../lib/accent";
-  import type {
-    ChannelPermissionReport,
-    LeaseScopedEventPayload,
+  import {
+    EVENT_HARVEST_PROGRESS,
+    EVENT_PURGE_PROGRESS,
+    type ChannelPermissionReport,
+    type HarvestProgress,
+    type PurgeProgress,
   } from "../lib/ipc";
   import { state as studio } from "../lib/state.svelte";
   import AuditLogTab from "./AuditLogTab.svelte";
   import SearchPreviewWorkbench from "./SearchPreviewWorkbench.svelte";
 
-  const LEASE_EVENT_NAME = "lease-scoped-event";
-
   const lease = $derived(studio.activeLease);
   const vault = $derived(studio.activeVault);
   const guildId = $derived(lease?.guild_id ?? "");
   const guildName = $derived(vault?.guild_name ?? `Guild •${guildLast4(guildId)}`);
-  const accent = $derived(guildId ? guildAccentColor(guildId) : "#4477BB");
+  const accent = $derived(guildId ? guildAccentColor(guildId) : "#3366AA");
   const last4 = $derived(guildId ? guildLast4(guildId) : "----");
   const botHandle = $derived(
     studio.botUsername
@@ -100,21 +101,37 @@
     if (!hasTauri) return;
 
     let active = true;
-    let unlisten: UnlistenFn | null = null;
+    const unlisteners: UnlistenFn[] = [];
 
-    void listen<LeaseScopedEventPayload>(LEASE_EVENT_NAME, (event) => {
-      studio.handleLeaseEvent(event.payload);
-    }).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
-      }
+    const register = <T>(
+      eventName: string,
+      handler: (payload: T) => void
+    ): void => {
+      void listen<T>(eventName, (event) => {
+        handler(event.payload);
+      })
+        .then((fn) => {
+          if (active) {
+            unlisteners.push(fn);
+          } else {
+            fn();
+          }
+        })
+        .catch(() => {
+          // Best-effort subscription if the Tauri event bridge is unavailable.
+        });
+    };
+
+    register<HarvestProgress>(EVENT_HARVEST_PROGRESS, (payload) => {
+      studio.handleHarvestProgress(payload);
+    });
+    register<PurgeProgress>(EVENT_PURGE_PROGRESS, (payload) => {
+      studio.handlePurgeProgress(payload);
     });
 
     return () => {
       active = false;
-      if (unlisten) {
+      for (const unlisten of unlisteners) {
         void Promise.resolve(unlisten()).catch(() => {
           // Best-effort cleanup if the Tauri event bridge is already torn down.
         });
@@ -131,21 +148,13 @@
 >
   <header class="workspace-header">
     <div class="workspace-identity">
-      {#if vault?.guild_icon}
-        <img
-          class="vault-avatar workspace-avatar-img"
-          src={vault.guild_icon}
-          alt={`${guildName} icon`}
-        />
-      {:else}
-        <span
-          class="vault-avatar"
-          aria-label={`${guildName} icon`}
-          data-testid="workspace-server-icon"
-        >
-          {guildName.slice(0, 1).toUpperCase()}
-        </span>
-      {/if}
+      <span
+        class="vault-avatar"
+        aria-label={`${guildName} icon`}
+        data-testid="workspace-server-icon"
+      >
+        {guildName.slice(0, 1).toUpperCase()}
+      </span>
 
       <div class="workspace-identity-text">
         <div class="workspace-title-row">
@@ -199,6 +208,34 @@
       </button>
     </div>
   </header>
+
+  {#if studio.closeSafeConfirmPending}
+    <div class="banner banner-warning" role="alert" data-testid="close-safe-confirm-banner">
+      <p>
+        <strong>Discard loaded preview?</strong>
+        You have {studio.previewMessages.length} preview message{studio.previewMessages.length === 1 ? "" : "s"} loaded.
+        Closing this safe will wipe all workspace state and zeroize the active session.
+      </p>
+      <div class="workspace-actions">
+        <button
+          type="button"
+          class="btn btn-compact btn-secondary"
+          onclick={() => studio.cancelCloseSafeConfirm()}
+          data-testid="close-safe-cancel-btn"
+        >
+          Keep Open
+        </button>
+        <button
+          type="button"
+          class="btn btn-compact btn-danger"
+          onclick={() => void studio.closeSafe(true)}
+          data-testid="close-safe-confirm-btn"
+        >
+          Discard &amp; Close Safe
+        </button>
+      </div>
+    </div>
+  {/if}
 
   {#if studio.workspaceError}
     <div class="banner banner-error" role="alert">

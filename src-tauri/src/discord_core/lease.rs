@@ -296,6 +296,7 @@ pub struct LeaseManager {
     next_operation_id: u64,
     active: Option<Arc<ContextLease>>,
     active_operation: Option<ActiveOperation>,
+    in_flight_tasks: usize,
 }
 
 impl LeaseManager {
@@ -340,6 +341,38 @@ impl LeaseManager {
     /// Borrows the active `ContextLease`, failing closed with `Unleased` if closed.
     pub fn active_lease(&self) -> Result<&ContextLease, FirewallViolation> {
         self.active.as_deref().ok_or(FirewallViolation::Unleased)
+    }
+
+    /// Returns the number of transient in-flight tasks currently holding a cloned `Arc<ContextLease>`.
+    pub fn in_flight_tasks(&self) -> usize {
+        self.in_flight_tasks
+    }
+
+    /// Clones a shared handle to the active `ContextLease` after verifying `expected_epoch`,
+    /// incrementing the in-flight task counter so `close_lease` can drain all secret-bearing
+    /// handles before reporting zeroization.
+    pub fn acquire_lease_handle(
+        &mut self,
+        expected_epoch: u64,
+    ) -> Result<Arc<ContextLease>, FirewallViolation> {
+        let lease = self.active.as_ref().ok_or(FirewallViolation::Unleased)?;
+        lease.verify_epoch(expected_epoch)?;
+        self.in_flight_tasks = self.in_flight_tasks.saturating_add(1);
+        Ok(Arc::clone(lease))
+    }
+
+    /// Releases one transient `Arc<ContextLease>` task handle acquired via `acquire_lease_handle`.
+    pub fn release_lease_handle(&mut self) {
+        self.in_flight_tasks = self.in_flight_tasks.saturating_sub(1);
+    }
+
+    /// Returns `true` when `active` has no outstanding external `Arc` clones or in-flight tasks.
+    pub fn is_lease_exclusive(&self) -> bool {
+        self.in_flight_tasks == 0
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|arc| Arc::strong_count(arc) == 1)
     }
 
     /// Clones a shared handle to the active `ContextLease` so callers can drop the

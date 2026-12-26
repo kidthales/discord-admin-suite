@@ -216,7 +216,7 @@ pub enum VaultError {
     #[error("invalid harvest_folder_name '{folder}' for guild_id '{guild_id}'")]
     InvalidHarvestFolder { folder: String, guild_id: String },
 
-    #[error("invalid {field}: path must be absolute, non-empty, and contain no '..' or NUL bytes")]
+    #[error("invalid {field}: path must be absolute, non-empty, and contain no '.', '..', or NUL bytes")]
     InvalidDirectory { field: &'static str },
 
     #[error("bot token must not be empty")]
@@ -292,13 +292,13 @@ pub enum VaultError {
     LockPoisoned,
 }
 
-/// Converts a Discord guild display name into a filesystem-safe lowercase slug.
-pub fn slugify_guild_name(guild_name: &str) -> String {
-    let mut slug = String::with_capacity(guild_name.len().min(MAX_GUILD_SLUG_LEN));
+/// Converts an arbitrary label into a bounded lowercase `[a-z0-9-]` slug.
+pub fn slugify_segment(raw: &str, fallback: &str, max_len: usize) -> String {
+    let mut slug = String::with_capacity(raw.len().min(max_len));
     let mut prev_dash = true;
 
-    for ch in guild_name.chars() {
-        if slug.len() >= MAX_GUILD_SLUG_LEN {
+    for ch in raw.chars() {
+        if slug.len() >= max_len {
             break;
         }
         if ch.is_ascii_alphanumeric() {
@@ -315,10 +315,15 @@ pub fn slugify_guild_name(guild_name: &str) -> String {
     }
 
     if slug.is_empty() {
-        "server".to_string()
+        fallback.to_string()
     } else {
         slug
     }
+}
+
+/// Converts a Discord guild display name into a filesystem-safe lowercase slug.
+pub fn slugify_guild_name(guild_name: &str) -> String {
+    slugify_segment(guild_name, "server", MAX_GUILD_SLUG_LEN)
 }
 
 /// Formats the immutable `harvest_folder_name = "<guild_slug>_<guild_id>"`.
@@ -342,14 +347,62 @@ fn validate_context_id(context_id: &str) -> Result<(), VaultError> {
 
 pub(crate) fn validate_dir_path(field: &'static str, path: &Path) -> Result<(), VaultError> {
     let raw = path.as_os_str().to_string_lossy();
+    let has_dot_segment = raw
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..");
     if raw.trim().is_empty()
         || raw.contains('\0')
         || !path.is_absolute()
-        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || has_dot_segment
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     {
         return Err(VaultError::InvalidDirectory { field });
     }
     Ok(())
+}
+
+/// Verifies `candidate` stays lexically and canonically inside `base` with zero `.` / `..`
+/// components and zero symlink escapes below `base`.
+pub(crate) fn is_contained_no_traversal_or_symlink(base: &Path, candidate: &Path) -> bool {
+    let raw = candidate.as_os_str().to_string_lossy();
+    if raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || !candidate.starts_with(base)
+    {
+        return false;
+    }
+
+    let Ok(rel) = candidate.strip_prefix(base) else {
+        return false;
+    };
+
+    let mut cur = base.to_path_buf();
+    let mut deepest_existing = base.exists().then(|| base.to_path_buf());
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+            deepest_existing = Some(cur.clone());
+        } else {
+            break;
+        }
+    }
+
+    if let (Ok(canon_base), Some(existing)) = (fs::canonicalize(base), deepest_existing) {
+        if let Ok(canon_existing) = fs::canonicalize(&existing) {
+            if !canon_existing.starts_with(&canon_base) {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 fn validate_harvest_folder_name(folder: &str, guild_id: &Snowflake) -> Result<(), VaultError> {
@@ -539,17 +592,16 @@ impl IndexStore for FileIndexStore {
     }
 }
 
-/// Atomically writes `index` to `<config_dir>/vaults.json` via temp-file + `sync_all` + rename.
-pub fn write_index_atomic(config_dir: &Path, index: &VaultIndex) -> Result<(), VaultError> {
-    validate_index(index)?;
-    fs::create_dir_all(config_dir).map_err(|err| VaultError::Io(err.to_string()))?;
-
-    let mut payload = serde_json::to_vec_pretty(index)
-        .map_err(|err| VaultError::Serialization(err.to_string()))?;
-    payload.push(b'\n');
-
-    let target_path = config_dir.join(VAULTS_FILENAME);
-    let tmp_path = config_dir.join(format!("{VAULTS_FILENAME}.tmp.{}", Uuid::new_v4()));
+/// Atomically writes `payload` to `target_path` inside `parent_dir` via temp-file +
+/// `0o600` permissions (Unix) + `sync_all` + `rename` + `sync_parent_dir`.
+pub(crate) fn write_file_atomic(
+    parent_dir: &Path,
+    target_path: &Path,
+    tmp_prefix: &str,
+    payload: &[u8],
+) -> io::Result<()> {
+    fs::create_dir_all(parent_dir)?;
+    let tmp_path = parent_dir.join(format!("{tmp_prefix}.tmp.{}", Uuid::new_v4()));
 
     let write_res = (|| -> io::Result<()> {
         let mut opts = OpenOptions::new();
@@ -560,20 +612,33 @@ pub fn write_index_atomic(config_dir: &Path, index: &VaultIndex) -> Result<(), V
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp_path)?;
-        file.write_all(&payload)?;
+        file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, &target_path)?;
-        sync_parent_dir(config_dir);
+        fs::rename(&tmp_path, target_path)?;
+        sync_parent_dir(parent_dir);
         Ok(())
     })();
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(VaultError::Io(err.to_string()));
+        return Err(err);
     }
 
     Ok(())
+}
+
+/// Atomically writes `index` to `<config_dir>/vaults.json` via temp-file + `sync_all` + rename.
+pub fn write_index_atomic(config_dir: &Path, index: &VaultIndex) -> Result<(), VaultError> {
+    validate_index(index)?;
+
+    let mut payload = serde_json::to_vec_pretty(index)
+        .map_err(|err| VaultError::Serialization(err.to_string()))?;
+    payload.push(b'\n');
+
+    let target_path = config_dir.join(VAULTS_FILENAME);
+    write_file_atomic(config_dir, &target_path, VAULTS_FILENAME, &payload)
+        .map_err(|err| VaultError::Io(err.to_string()))
 }
 
 #[cfg(unix)]

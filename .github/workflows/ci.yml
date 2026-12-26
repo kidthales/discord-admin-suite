@@ -24,8 +24,14 @@ concurrency:
 
 jobs:
   verify:
-    name: verify
-    runs-on: ubuntu-latest
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - windows-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -37,6 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Tauri Linux system dependencies
+        if: matrix.os == 'ubuntu-22.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -58,7 +65,12 @@ jobs:
         run: npm ci
 
       - name: Install Playwright Chromium
+        if: matrix.os == 'ubuntu-22.04'
         run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium
+        if: matrix.os == 'windows-latest'
+        run: npx playwright install chromium
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -78,6 +90,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.os }}
           path: playwright-report/
           retention-days: 7

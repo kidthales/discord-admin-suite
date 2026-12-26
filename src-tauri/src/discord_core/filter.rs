@@ -25,6 +25,9 @@ pub const SEVEN_DAYS_MS: u64 = 7 * ONE_DAY_MS;
 /// Duration of 30 days in milliseconds.
 pub const THIRTY_DAYS_MS: u64 = 30 * ONE_DAY_MS;
 
+/// Duration of 365 days (1 year) in milliseconds.
+pub const ONE_YEAR_MS: u64 = 365 * ONE_DAY_MS;
+
 /// Maximum compiled regex NFA size limit (256 KiB).
 pub const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
@@ -47,6 +50,7 @@ pub enum DatePreset {
     Last30Days,
     OlderThan14Days,
     OlderThan30Days,
+    OlderThan1Year,
     Custom,
 }
 
@@ -74,6 +78,7 @@ impl DateRangeFilter {
             DatePreset::Last30Days => (Some(now_ms.saturating_sub(THIRTY_DAYS_MS)), Some(now_ms)),
             DatePreset::OlderThan14Days => (None, Some(now_ms.saturating_sub(FOURTEEN_DAYS_MS))),
             DatePreset::OlderThan30Days => (None, Some(now_ms.saturating_sub(THIRTY_DAYS_MS))),
+            DatePreset::OlderThan1Year => (None, Some(now_ms.saturating_sub(ONE_YEAR_MS))),
             DatePreset::Custom => (self.after_unix_ms, self.before_unix_ms),
         };
 
@@ -614,11 +619,6 @@ impl CompiledFilter {
         }
 
         Ok(Ok(matched_atts))
-    }
-
-    /// Evaluates message-level and attachment predicates on a single message (ignores `keep_recent_n`).
-    pub fn matches_message(&self, msg: &DiscordMessage) -> Result<bool, FilterError> {
-        Ok(self.evaluate_message(msg)?.is_ok())
     }
 
     /// Sorts `messages` descending by numeric Snowflake ID, protects `keep_recent_n`, and filters the rest.

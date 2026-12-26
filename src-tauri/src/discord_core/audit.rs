@@ -17,16 +17,14 @@ use crate::discord_core::lease::{ContextLease, FirewallViolation};
 use crate::discord_core::permissions::GuildChannel;
 use crate::discord_core::snowflake::{snowflake_to_timestamp_ms, SnowflakeError};
 use crate::discord_core::vault_registry::{
-    slugify_guild_name, validate_dir_path, ServerVault, Snowflake, VaultError,
+    is_contained_no_traversal_or_symlink, slugify_guild_name, validate_dir_path, write_file_atomic,
+    ServerVault, Snowflake, VaultError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 use thiserror::Error;
-use uuid::Uuid;
 
 /// Current on-disk schema version for provenance-stamped audit log JSON exports.
 pub const AUDIT_EXPORT_SCHEMA_VERSION: u32 = 1;
@@ -1169,11 +1167,7 @@ pub fn build_audit_export_path(
     );
     let candidate = vault.audit_export_dir.join(filename);
 
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        || !candidate.starts_with(&vault.audit_export_dir)
-    {
+    if !is_contained_no_traversal_or_symlink(&vault.audit_export_dir, &candidate) {
         return Err(AuditError::PathEscape {
             path: candidate.display().to_string(),
         });
@@ -1316,7 +1310,6 @@ pub fn export_audit_log(
     }
 
     let target_path = build_audit_export_path(vault, format, now_unix_ms)?;
-    fs::create_dir_all(&vault.audit_export_dir).map_err(|err| AuditError::Io(err.to_string()))?;
 
     let envelope = AuditExportEnvelope {
         schema_version: AUDIT_EXPORT_SCHEMA_VERSION,
@@ -1340,29 +1333,9 @@ pub fn export_audit_log(
     };
 
     let bytes_written = payload.len() as u64;
-    let tmp_name = format!(
-        ".audit_export.tmp.{}.{}",
-        Uuid::new_v4(),
-        format.extension()
-    );
-    let tmp_path = vault.audit_export_dir.join(tmp_name);
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &target_path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(AuditError::Io(err.to_string()));
-    }
+    let tmp_prefix = format!(".audit_export.{}", format.extension());
+    write_file_atomic(&vault.audit_export_dir, &target_path, &tmp_prefix, &payload)
+        .map_err(|err| AuditError::Io(err.to_string()))?;
 
     Ok(AuditExportReceipt {
         path: target_path,
@@ -1381,8 +1354,11 @@ mod tests {
     use crate::discord_core::lease::LeaseManager;
     use crate::discord_core::vault_registry::{CredentialStatus, ServerVault};
     use std::collections::VecDeque;
+    use std::fs;
+    use std::io;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use uuid::Uuid;
     use zeroize::Zeroizing;
 
     #[derive(Clone)]

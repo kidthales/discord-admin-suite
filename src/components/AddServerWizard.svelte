@@ -1,5 +1,6 @@
 <script lang="ts">
   import { guildLast4 } from "../lib/accent";
+  import { openExternalUrl } from "../lib/ipc";
   import { state as studio } from "../lib/state.svelte";
 
   const DEV_PORTAL_URL = "https://discord.com/developers/applications";
@@ -7,6 +8,19 @@
   let tokenInput = $state("");
   let harvestBaseDir = $state("");
   let auditExportDir = $state("");
+
+  async function handleOpenExternalUrl(
+    event: MouseEvent,
+    url: string
+  ): Promise<void> {
+    event.preventDefault();
+    try {
+      await openExternalUrl(url);
+    } catch {
+      // Fallback for non-Tauri browser preview environments.
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
 
   function resetLocalInputs(): void {
     tokenInput = "";
@@ -21,9 +35,11 @@
 
   async function handleVerifyToken(event: Event): Promise<void> {
     event.preventDefault();
-    const ok = await studio.verifyToken(tokenInput.trim());
-    if (ok) {
-      // Clear raw token from JS component state immediately after ephemeral backend staging.
+    const submitted = tokenInput.trim();
+    try {
+      await studio.verifyToken(submitted);
+    } finally {
+      // Always clear raw token from JS component state immediately, even on failure.
       tokenInput = "";
     }
   }
@@ -99,7 +115,11 @@
           <ol class="guide-list">
             <li>
               Open the
-              <a href={DEV_PORTAL_URL} target="_blank" rel="noreferrer">
+              <a
+                href={DEV_PORTAL_URL}
+                rel="noreferrer"
+                onclick={(e) => void handleOpenExternalUrl(e, DEV_PORTAL_URL)}
+              >
                 Discord Developer Portal
               </a>
               and click <strong>New Application</strong>.
@@ -221,8 +241,12 @@
               <a
                 class="invite-link mono"
                 href={studio.candidate.gate.invite_url}
-                target="_blank"
                 rel="noreferrer"
+                onclick={(e) => {
+                  if (studio.candidate?.gate.state === "no_guilds") {
+                    void handleOpenExternalUrl(e, studio.candidate.gate.invite_url);
+                  }
+                }}
               >
                 {studio.candidate.gate.invite_url}
               </a>

@@ -16,12 +16,16 @@ use crate::discord_core::lease::{ContextLease, FirewallViolation};
 use crate::discord_core::snowflake::{
     snowflake_to_timestamp_ms, DiscordAttachment, DiscordMessage, SnowflakeError,
 };
-use crate::discord_core::vault_registry::{validate_dir_path, ServerVault, Snowflake, VaultError};
+use crate::discord_core::vault_registry::{
+    is_contained_no_traversal_or_symlink, validate_dir_path, write_file_atomic, ServerVault,
+    Snowflake, VaultError,
+};
+pub use crate::discord_core::vault_registry::slugify_segment;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
@@ -227,6 +231,9 @@ pub struct HarvestRequest<'a> {
     pub messages: &'a [DiscordMessage],
     pub expected_epoch: u64,
     pub now_unix_ms: u64,
+    /// Optional attachment-ID allowlist for filtered `"Download Media Only"` runs.
+    /// `None` harvests 100% of attachments on every message (used by Two-Phase Purge).
+    pub allowed_attachment_ids: Option<&'a HashSet<Snowflake>>,
 }
 
 /// Streaming CDN transport abstraction for production `reqwest` and deterministic tests.
@@ -310,33 +317,19 @@ pub(crate) fn unix_ms_to_utc(unix_ms: u64) -> UtcDateTime {
     }
 }
 
-/// Converts an arbitrary label into a bounded lowercase `[a-z0-9-]` slug.
-pub fn slugify_segment(raw: &str, fallback: &str, max_len: usize) -> String {
-    let mut slug = String::with_capacity(raw.len().min(max_len));
-    let mut prev_dash = true;
-
-    for ch in raw.chars() {
-        if slug.len() >= max_len {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-    }
-
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-
-    if slug.is_empty() {
-        fallback.to_string()
-    } else {
-        slug
-    }
+/// Verifies that the vault's locked guild archive directory can be created and written to.
+pub fn verify_harvest_dir_writable(vault: &ServerVault) -> Result<PathBuf, HarvesterError> {
+    let guild_root = resolve_locked_guild_root(vault)?;
+    fs::create_dir_all(&guild_root).map_err(|err| HarvesterError::Io(err.to_string()))?;
+    let probe_path = guild_root.join(format!(".write-probe.{}", Uuid::new_v4()));
+    let probe_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .and_then(|mut f| f.write_all(b"ok"));
+    let _ = fs::remove_file(&probe_path);
+    probe_res.map_err(|err| HarvesterError::Io(err.to_string()))?;
+    Ok(guild_root)
 }
 
 fn is_windows_reserved_stem(stem: &str) -> bool {
@@ -479,15 +472,7 @@ pub fn resolve_locked_guild_root(vault: &ServerVault) -> Result<PathBuf, Harvest
 }
 
 fn ensure_contained_no_traversal(base: &Path, candidate: &Path) -> Result<(), HarvesterError> {
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err(HarvesterError::PathEscape {
-            path: candidate.display().to_string(),
-        });
-    }
-    if !candidate.starts_with(base) {
+    if !is_contained_no_traversal_or_symlink(base, candidate) {
         return Err(HarvesterError::PathEscape {
             path: candidate.display().to_string(),
         });
@@ -592,31 +577,13 @@ pub fn save_manifest_atomic(
     guild_root: &Path,
     manifest: &HarvestManifest,
 ) -> Result<PathBuf, HarvesterError> {
-    fs::create_dir_all(guild_root).map_err(|err| HarvesterError::Io(err.to_string()))?;
-
     let mut payload = serde_json::to_vec_pretty(manifest)
         .map_err(|err| HarvesterError::Serialization(err.to_string()))?;
     payload.push(b'\n');
 
     let target_path = guild_root.join(MANIFEST_FILENAME);
-    let tmp_path = guild_root.join(format!("{MANIFEST_FILENAME}.tmp.{}", Uuid::new_v4()));
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &target_path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(HarvesterError::Io(err.to_string()));
-    }
+    write_file_atomic(guild_root, &target_path, MANIFEST_FILENAME, &payload)
+        .map_err(|err| HarvesterError::Io(err.to_string()))?;
 
     Ok(target_path)
 }
@@ -813,7 +780,19 @@ where
     let guild_root = resolve_locked_guild_root(req.vault)?;
     let mut manifest = load_manifest(&guild_root, req.vault)?;
 
-    let total_attachments: usize = req.messages.iter().map(|m| m.attachments.len()).sum();
+    let total_attachments: usize = req
+        .messages
+        .iter()
+        .map(|m| {
+            m.attachments
+                .iter()
+                .filter(|att| {
+                    req.allowed_attachment_ids
+                        .is_none_or(|allowed| allowed.contains(&att.id))
+                })
+                .count()
+        })
+        .sum();
     let mut downloaded_count = 0usize;
     let mut skipped_count = 0usize;
     let mut failed_count = 0usize;
@@ -829,6 +808,11 @@ where
             });
         }
         for att in &msg.attachments {
+            if let Some(allowed) = req.allowed_attachment_ids {
+                if !allowed.contains(&att.id) {
+                    continue;
+                }
+            }
             if is_cancelled() {
                 cancelled = true;
                 break 'outer;
@@ -1124,6 +1108,7 @@ mod tests {
             messages: &[msg],
             expected_epoch: snap.lease_epoch,
             now_unix_ms: 1_735_689_700_000,
+            allowed_attachment_ids: None,
         };
 
         let mut progress_events = Vec::new();
@@ -1207,6 +1192,7 @@ mod tests {
             messages: &[msg],
             expected_epoch: snap.lease_epoch,
             now_unix_ms: 1_735_689_700_000,
+            allowed_attachment_ids: None,
         };
 
         let outcome = harvest_attachments(
@@ -1256,6 +1242,7 @@ mod tests {
             messages: &[],
             expected_epoch: snap.lease_epoch,
             now_unix_ms: 1_735_689_700_000,
+            allowed_attachment_ids: None,
         };
         let err = harvest_attachments(
             &MockCdn::default(),

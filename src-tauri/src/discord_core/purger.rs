@@ -24,11 +24,13 @@ use crate::discord_core::harvester::{
     HarvesterError,
 };
 use crate::discord_core::lease::{ContextLease, FirewallViolation};
+use crate::discord_core::permissions::ChannelPermissionReport;
 use crate::discord_core::snowflake::{
     self, is_older_than_14_days, DiscordMessage, PagerError, SnowflakeError,
 };
 use crate::discord_core::vault_registry::{ServerVault, Snowflake};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use thiserror::Error;
@@ -116,6 +118,8 @@ pub struct PurgeConfig {
     pub backup_before_purge: bool,
     /// When `true`, skips all archive writes and DELETE/bulk-delete requests and returns plan counts.
     pub dry_run: bool,
+    /// When `false` (default), rejects any request containing a pinned message (`msg.pinned == true`).
+    pub allow_pinned: bool,
     /// Maximum batch size for `<14d` bulk deletes (`2..=100`).
     pub bulk_batch_size: usize,
     /// Delay inserted between consecutive `>=14d` single deletes.
@@ -133,6 +137,7 @@ impl Default for PurgeConfig {
         Self {
             backup_before_purge: true,
             dry_run: false,
+            allow_pinned: false,
             bulk_batch_size: BULK_DELETE_MAX_BATCH,
             single_delete_delay: DEFAULT_SINGLE_DELETE_DELAY,
             pause_poll_interval: DEFAULT_PAUSE_POLL_INTERVAL,
@@ -243,16 +248,38 @@ pub enum PurgerError {
         cancelled: bool,
         reason: String,
     },
+
+    #[error("missing required permissions for channel '{channel_id}': {}", missing.join(", "))]
+    MissingPermissions {
+        channel_id: String,
+        missing: Vec<String>,
+    },
+
+    #[error(
+        "pinned message '{message_id}' is protected; set allow_pinned=true to override pinned protection"
+    )]
+    PinnedMessageProtected { message_id: String },
+
+    #[error("purge request serialization error: {0}")]
+    Serialization(String),
+}
+
+/// Verifies pre-flight channel permissions (`VIEW_CHANNEL`, `READ_MESSAGE_HISTORY`, `MANAGE_MESSAGES`, `CONNECT`).
+pub fn verify_channel_purge_permissions(
+    report: &ChannelPermissionReport,
+) -> Result<(), PurgerError> {
+    if !report.missing_for_purge.is_empty() {
+        return Err(PurgerError::MissingPermissions {
+            channel_id: report.channel_id.to_string(),
+            missing: report.missing_for_purge.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Returns the canonical server-side purge confirmation token: `<guild_id_last4>/#<channel-name>`.
 pub fn expected_confirmation_token(guild_id: &Snowflake, channel_name: &str) -> String {
-    let raw_id = guild_id.as_str();
-    let last4 = if raw_id.len() > 4 {
-        &raw_id[raw_id.len() - 4..]
-    } else {
-        raw_id
-    };
+    let last4 = guild_id.last4();
     let clean_channel = channel_name.trim().trim_start_matches('#');
     format!("{last4}/#{clean_channel}")
 }
@@ -360,7 +387,7 @@ fn delete_bulk_batch<T: HttpTransport, C: Clock>(
     let body = serde_json::to_string(&BulkDeletePayload {
         messages: batch_ids,
     })
-    .unwrap_or_default();
+    .map_err(|err| PurgerError::Serialization(err.to_string()))?;
 
     let request = AuthorizedRequest {
         method: HttpMethod::Post,
@@ -443,12 +470,22 @@ where
         req.confirmation_token,
     )?;
 
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(req.messages.len());
+    let mut unique_messages: Vec<DiscordMessage> = Vec::with_capacity(req.messages.len());
     for msg in req.messages {
         if msg.channel_id != *req.channel_id {
             return Err(PurgerError::ChannelIdMismatch {
                 expected_channel_id: req.channel_id.to_string(),
                 received_channel_id: msg.channel_id.to_string(),
             });
+        }
+        if !config.allow_pinned && msg.pinned {
+            return Err(PurgerError::PinnedMessageProtected {
+                message_id: msg.id.to_string(),
+            });
+        }
+        if seen_ids.insert(msg.id.as_str()) {
+            unique_messages.push(msg.clone());
         }
     }
 
@@ -471,7 +508,7 @@ where
         )?;
     }
 
-    let (bulk_msgs, single_msgs) = partition_by_bulk_cutoff(req.messages, req.now_unix_ms)?;
+    let (bulk_msgs, single_msgs) = partition_by_bulk_cutoff(&unique_messages, req.now_unix_ms)?;
     let mut outcome = PurgeOutcome {
         lease_epoch: lease.lease_epoch(),
         guild_id: lease.guild_id().clone(),
@@ -485,7 +522,7 @@ where
         bulk_deleted_count: 0,
         single_deleted_count: 0,
         failed_count: 0,
-        total_messages: req.messages.len(),
+        total_messages: unique_messages.len(),
         bulk_eligible_count: bulk_msgs.len(),
         single_eligible_count: single_msgs.len(),
         failures: Vec::new(),
@@ -515,7 +552,7 @@ where
     }
 
     // Phase 1: Backup/Archive barrier (must finish with 0 failures and 0 cancel before any delete).
-    let has_attachments = req.messages.iter().any(|m| !m.attachments.is_empty());
+    let has_attachments = unique_messages.iter().any(|m| !m.attachments.is_empty());
     if config.backup_before_purge && has_attachments {
         if control.wait_if_paused(rest_client.clock(), config.pause_poll_interval) {
             outcome.phase1_aborted = true;
@@ -539,9 +576,10 @@ where
             vault: req.vault,
             channel_id: req.channel_id,
             channel_name: Some(req.channel_name),
-            messages: req.messages,
+            messages: &unique_messages,
             expected_epoch: req.expected_epoch,
             now_unix_ms: req.now_unix_ms,
+            allowed_attachment_ids: None,
         };
 
         let harvest_result = harvester::harvest_attachments(

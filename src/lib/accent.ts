@@ -3,15 +3,15 @@
  * Hex values only per Paul Tol attribution policy (no invented color names).
  */
 export const TOL_DARK_ACCENTS: readonly string[] = [
-  "#4477BB",
-  "#CC4466",
+  "#3366AA",
+  "#B53355",
   "#228833",
   "#2255AA",
   "#993366",
   "#006644",
   "#117788",
   "#882288",
-  "#BB4488",
+  "#A33373",
   "#775500",
   "#444444",
 ];

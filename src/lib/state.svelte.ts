@@ -2,21 +2,27 @@ import {
   clearEnrollmentCandidate,
   closeVaultLease,
   confirmEnrollmentGuild,
+  executeChannelPurge,
   exportAuditLog,
   fetchAuditLog,
   fetchGuildChannelTree,
   forgetVault,
+  harvestChannelMedia,
   listVaults,
   normalizeIpcError,
   openVaultLease,
+  pauseActivePurge,
   probeKeyring,
   recheckEnrollmentIntent,
   refreshEnrollmentGuilds,
   requestLeaseCancel,
+  resumeActivePurge,
   rotateVaultToken,
+  scanChannelMessages,
   updateVaultFolders,
   validateTokenShape,
   verifyEnrollmentCandidate,
+  verifyHarvestDirectoryWritable,
   type AppInfo,
   type AuditActionCategory,
   type AuditActorOption,
@@ -25,9 +31,10 @@ import {
   type DecodedAuditEntry,
   type EnrollmentCandidateSnapshot,
   type GuildChannelTree,
+  type HarvestProgress,
   type IpcError,
-  type LeaseScopedEventPayload,
   type LeaseSnapshot,
+  type PurgeProgress,
   type ServerVault,
 } from "./ipc";
 import {
@@ -44,9 +51,13 @@ import {
   type ExecutionMode,
 } from "./execution";
 import {
+  buildBackendMessageFilter,
   createDefaultWorkbenchFilters,
+  discordMessageToPreviewItem,
   filterPreviewMessages,
+  getMatchingAttachments,
   isMessageSpared,
+  previewItemToDiscordMessage,
   type MessagePreviewItem,
   type WorkbenchFilters,
 } from "./workbench";
@@ -119,14 +130,18 @@ class StudioState {
   selectedChannelId = $state<string | null>(null);
   selectedThreadId = $state<string | null>(null);
   botUsername = $state<string | null>(null);
-  previewMessageIds = $state<string[]>([]);
-  selectedMessageIds = $state<string[]>([]);
-  activeFilters = $state<Record<string, unknown>>({});
   previewMessages = $state<MessagePreviewItem[]>([]);
   sparedMessageIds = $state<string[]>([]);
   workbenchFilters = $state<WorkbenchFilters>(createDefaultWorkbenchFilters());
   protectPinnedUnlocked = $state(false);
   advancedDrawerOpen = $state(false);
+  scanLoading = $state(false);
+  scanLoadingMore = $state(false);
+  scanError = $state<IpcError | null>(null);
+  scanNextBefore = $state<string | null>(null);
+  scanExhausted = $state(false);
+  scanPagesFetched = $state(0);
+  closeSafeConfirmPending = $state(false);
   workspaceClosing = $state(false);
   workspaceError = $state<IpcError | null>(null);
   staleEventCount = $state(0);
@@ -268,14 +283,18 @@ class StudioState {
     this.selectedChannelId = null;
     this.selectedThreadId = null;
     this.botUsername = null;
-    this.previewMessageIds = [];
-    this.selectedMessageIds = [];
-    this.activeFilters = {};
     this.previewMessages = [];
     this.sparedMessageIds = [];
     this.workbenchFilters = createDefaultWorkbenchFilters();
     this.protectPinnedUnlocked = false;
     this.advancedDrawerOpen = false;
+    this.scanLoading = false;
+    this.scanLoadingMore = false;
+    this.scanError = null;
+    this.scanNextBefore = null;
+    this.scanExhausted = false;
+    this.scanPagesFetched = 0;
+    this.closeSafeConfirmPending = false;
     this.workspaceClosing = false;
     this.workspaceError = null;
     this.staleEventCount = 0;
@@ -528,7 +547,123 @@ class StudioState {
     this.executionMode = mode;
   }
 
-  startExecution(params: {
+  async scanChannel(options?: {
+    channelId?: string;
+    append?: boolean;
+    maxPages?: number;
+  }): Promise<boolean> {
+    const lease = this.activeLease;
+    const targetId =
+      options?.channelId ?? this.selectedThreadId ?? this.selectedChannelId;
+    if (!lease || !targetId) return false;
+
+    const append = options?.append === true;
+    const expectedEpoch = lease.lease_epoch;
+    const expectedGuildId = lease.guild_id;
+
+    if (append) {
+      if (this.scanExhausted || !this.scanNextBefore || this.scanLoadingMore) {
+        return false;
+      }
+      this.scanLoadingMore = true;
+    } else {
+      this.scanLoading = true;
+      this.scanNextBefore = null;
+      this.scanExhausted = false;
+      this.scanPagesFetched = 0;
+    }
+    this.scanError = null;
+    this.workspaceError = null;
+    this.activeLease = {
+      ...lease,
+      active_operation: "scanning_preview",
+      cancel_requested: false,
+    };
+
+    try {
+      const result = await scanChannelMessages({
+        expected_epoch: expectedEpoch,
+        channel_id: targetId,
+        before: append ? this.scanNextBefore : null,
+        max_pages: options?.maxPages ?? 3,
+        filter: buildBackendMessageFilter(this.workbenchFilters),
+      });
+
+      const currentTarget = this.selectedThreadId ?? this.selectedChannelId;
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId ||
+        result.lease_epoch !== expectedEpoch ||
+        result.guild_id !== expectedGuildId ||
+        result.channel_id !== targetId ||
+        currentTarget !== targetId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+
+      const mapped = result.matched_messages.map((msg) =>
+        discordMessageToPreviewItem(msg, result.matched_attachment_ids?.[msg.id])
+      );
+
+      if (append) {
+        const seen = new Set(this.previewMessages.map((m) => m.id));
+        const merged = [...this.previewMessages];
+        for (const item of mapped) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        this.previewMessages = merged;
+        this.scanPagesFetched += result.pages_fetched;
+      } else {
+        this.previewMessages = mapped;
+        this.sparedMessageIds = [];
+        this.scanPagesFetched = result.pages_fetched;
+      }
+
+      this.scanNextBefore = result.next_before;
+      this.scanExhausted = result.exhausted;
+      return true;
+    } catch (err) {
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.scanError = ipcErr;
+      return false;
+    } finally {
+      if (
+        this.activeLease &&
+        this.activeLease.lease_epoch === expectedEpoch &&
+        this.activeLease.guild_id === expectedGuildId
+      ) {
+        this.scanLoading = false;
+        this.scanLoadingMore = false;
+        if (this.activeLease.active_operation === "scanning_preview") {
+          this.activeLease = {
+            ...this.activeLease,
+            active_operation: null,
+            cancel_requested: false,
+          };
+        }
+      }
+    }
+  }
+
+  async loadMoreScanMessages(channelId?: string): Promise<boolean> {
+    return this.scanChannel({ channelId, append: true });
+  }
+
+  async startExecution(params: {
     mode: ExecutionMode;
     channelId: string;
     channelName: string;
@@ -537,7 +672,7 @@ class StudioState {
     messages: readonly MessagePreviewItem[];
     sparedIds: readonly string[];
     protectPinned: boolean;
-  }): boolean {
+  }): Promise<boolean> {
     const lease = this.activeLease;
     if (!lease) {
       this.workspaceError = {
@@ -581,34 +716,64 @@ class StudioState {
       return false;
     }
 
-    const totalAttachments = targeted.reduce(
-      (sum, msg) => sum + msg.attachments.length,
-      0
-    );
     const option = getExecutionModeOption(params.mode);
+    const expectedEpoch = lease.lease_epoch;
+    const expectedGuildId = lease.guild_id;
+
+    // Pre-flight writable-directory check before entering HarvestingMedia.
+    if (option.downloads_media) {
+      this.executionBusy = true;
+      this.workspaceError = null;
+      try {
+        await verifyHarvestDirectoryWritable(expectedEpoch);
+      } catch (err) {
+        const ipcErr = normalizeIpcError(err);
+        this.workspaceError = ipcErr;
+        this.executionBusy = false;
+        return false;
+      }
+    }
+
+    // Scope attachment list to matched attachments for Download Media Only;
+    // preserve 100% of attachments on a message prior to deleting it in Download Then Purge.
+    const allowedAttachmentIds =
+      params.mode === "download_only"
+        ? targeted.flatMap((msg) =>
+            getMatchingAttachments(msg, this.workbenchFilters).map((a) => a.id)
+          )
+        : null;
+
+    const totalAttachments =
+      allowedAttachmentIds !== null
+        ? allowedAttachmentIds.length
+        : targeted.reduce((sum, msg) => sum + msg.attachments.length, 0);
+
     const initialPhase: "downloading" | "purging" = option.downloads_media
       ? "downloading"
       : "purging";
     const activeOp = option.downloads_media
       ? "harvesting_media"
       : "purging_messages";
+    const trimmedReason = params.auditLogReason
+      .trim()
+      .slice(0, MAX_AUDIT_LOG_REASON_LENGTH);
 
     this.workspaceError = null;
     this.executionMode = params.mode;
     this.executionModalOpen = true;
+    this.executionBusy = false;
     this.executionJob = {
       mode: params.mode,
       phase: initialPhase,
       previous_phase: initialPhase,
       target_channel_id: params.channelId,
       target_channel_name: params.channelName.replace(/^#/, ""),
-      guild_id: lease.guild_id,
-      guild_name: this.activeVault?.guild_name ?? `Guild •${guildLast4(lease.guild_id)}`,
-      guild_last4: guildLast4(lease.guild_id),
-      lease_epoch: lease.lease_epoch,
-      audit_log_reason: params.auditLogReason
-        .trim()
-        .slice(0, MAX_AUDIT_LOG_REASON_LENGTH),
+      guild_id: expectedGuildId,
+      guild_name:
+        this.activeVault?.guild_name ?? `Guild •${guildLast4(expectedGuildId)}`,
+      guild_last4: guildLast4(expectedGuildId),
+      lease_epoch: expectedEpoch,
+      audit_log_reason: trimmedReason,
       total_messages: targeted.length,
       downloaded_messages: 0,
       purged_messages: 0,
@@ -626,42 +791,199 @@ class StudioState {
       active_operation: activeOp,
       cancel_requested: false,
     };
-    return true;
-  }
 
-  pauseExecution(): void {
-    const job = this.executionJob;
-    if (!job || (job.phase !== "downloading" && job.phase !== "purging")) {
-      return;
-    }
-    this.executionJob = {
-      ...job,
-      previous_phase: job.phase,
-      phase: "paused",
-      paused: true,
-      status_message: "Paused. In-flight requests have settled.",
-    };
-  }
+    const discordMessages = targeted.map(previewItemToDiscordMessage);
 
-  resumeExecution(): void {
-    const job = this.executionJob;
-    if (!job || job.phase !== "paused" || job.cancel_requested) return;
-    const resumed = job.previous_phase;
-    this.executionJob = {
-      ...job,
-      phase: resumed,
-      paused: false,
-      status_message:
-        resumed === "downloading"
-          ? "Phase 1: Resumed downloading media attachments…"
-          : "Phase 2: Resumed purging targeted messages…",
-    };
-    if (this.activeLease) {
+    try {
+      if (params.mode === "download_only") {
+        const outcome = await harvestChannelMedia({
+          expected_epoch: expectedEpoch,
+          channel_id: params.channelId,
+          channel_name: params.channelName.replace(/^#/, ""),
+          messages: discordMessages,
+          allowed_attachment_ids: allowedAttachmentIds,
+        });
+        if (
+          !this.activeLease ||
+          this.activeLease.lease_epoch !== expectedEpoch ||
+          this.activeLease.guild_id !== expectedGuildId
+        ) {
+          this.staleEventCount += 1;
+          return false;
+        }
+        const finalPhase = outcome.cancelled ? "cancelled" : "completed";
+        if (this.executionJob) {
+          this.executionJob = {
+            ...this.executionJob,
+            phase: finalPhase,
+            paused: false,
+            downloaded_attachments:
+              outcome.downloaded_count + outcome.skipped_count,
+            downloaded_messages: outcome.cancelled
+              ? this.executionJob.downloaded_messages
+              : targeted.length,
+            failed_messages: outcome.failed_count,
+            cancel_requested: outcome.cancelled,
+            status_message: outcome.cancelled
+              ? "Media harvest cancelled and drained. Safe can now be closed."
+              : `Harvest complete: ${outcome.downloaded_count} downloaded, ${outcome.skipped_count} skipped, ${outcome.failed_count} failed.`,
+          };
+        }
+      } else {
+        const outcome = await executeChannelPurge({
+          expected_epoch: expectedEpoch,
+          channel_id: params.channelId,
+          channel_name: params.channelName.replace(/^#/, ""),
+          confirmation_token: params.confirmText.trim(),
+          messages: discordMessages,
+          backup_before_purge: option.downloads_media,
+          dry_run: false,
+          allow_pinned: !params.protectPinned,
+          audit_log_reason: trimmedReason || null,
+        });
+        if (
+          !this.activeLease ||
+          this.activeLease.lease_epoch !== expectedEpoch ||
+          this.activeLease.guild_id !== expectedGuildId
+        ) {
+          this.staleEventCount += 1;
+          return false;
+        }
+        const finalPhase = outcome.cancelled ? "cancelled" : "completed";
+        if (this.executionJob) {
+          this.executionJob = {
+            ...this.executionJob,
+            phase: finalPhase,
+            paused: false,
+            downloaded_attachments:
+              outcome.archived_count + outcome.archived_skipped,
+            purged_messages: outcome.deleted_count,
+            failed_messages: outcome.failed_count,
+            cancel_requested: outcome.cancelled,
+            status_message: outcome.cancelled
+              ? "Purge cancelled and drained. Safe can now be closed."
+              : `Purge complete: ${outcome.deleted_count} deleted (${outcome.bulk_deleted_count} bulk, ${outcome.single_deleted_count} single), ${outcome.failed_count} failed.`,
+          };
+        }
+      }
+
+      if (
+        this.activeLease &&
+        this.activeLease.lease_epoch === expectedEpoch
+      ) {
+        this.activeLease = {
+          ...this.activeLease,
+          active_operation: null,
+          cancel_requested: false,
+        };
+      }
+      return true;
+    } catch (err) {
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const ipcErr = normalizeIpcError(err);
+      this.workspaceError = ipcErr;
+      if (this.executionJob) {
+        this.executionJob = {
+          ...this.executionJob,
+          phase: "cancelled",
+          paused: false,
+          status_message: `${ipcErr.code}: ${ipcErr.message}`,
+        };
+      }
       this.activeLease = {
         ...this.activeLease,
-        active_operation:
-          resumed === "downloading" ? "harvesting_media" : "purging_messages",
+        active_operation: null,
+        cancel_requested: false,
       };
+      return false;
+    }
+  }
+
+  async pauseExecution(): Promise<boolean> {
+    const lease = this.activeLease;
+    const job = this.executionJob;
+    if (
+      !lease ||
+      !job ||
+      job.mode === "download_only" ||
+      (job.phase !== "downloading" && job.phase !== "purging")
+    ) {
+      return false;
+    }
+    this.executionBusy = true;
+    try {
+      await pauseActivePurge(lease.lease_epoch);
+      if (this.executionJob && this.executionJob.lease_epoch === lease.lease_epoch) {
+        this.executionJob = {
+          ...this.executionJob,
+          previous_phase:
+            this.executionJob.phase === "downloading" ||
+            this.executionJob.phase === "purging"
+              ? this.executionJob.phase
+              : this.executionJob.previous_phase,
+          phase: "paused",
+          paused: true,
+          status_message: "Paused. In-flight requests have settled.",
+        };
+      }
+      return true;
+    } catch (err) {
+      this.workspaceError = normalizeIpcError(err);
+      return false;
+    } finally {
+      this.executionBusy = false;
+    }
+  }
+
+  async resumeExecution(): Promise<boolean> {
+    const lease = this.activeLease;
+    const job = this.executionJob;
+    if (
+      !lease ||
+      !job ||
+      job.mode === "download_only" ||
+      job.phase !== "paused" ||
+      job.cancel_requested
+    ) {
+      return false;
+    }
+    this.executionBusy = true;
+    try {
+      await resumeActivePurge(lease.lease_epoch);
+      if (this.executionJob && this.executionJob.lease_epoch === lease.lease_epoch) {
+        const resumed = this.executionJob.previous_phase;
+        this.executionJob = {
+          ...this.executionJob,
+          phase: resumed,
+          paused: false,
+          status_message:
+            resumed === "downloading"
+              ? "Phase 1: Resumed downloading media attachments…"
+              : "Phase 2: Resumed purging targeted messages…",
+        };
+        if (this.activeLease) {
+          this.activeLease = {
+            ...this.activeLease,
+            active_operation:
+              resumed === "downloading"
+                ? "harvesting_media"
+                : "purging_messages",
+          };
+        }
+      }
+      return true;
+    } catch (err) {
+      this.workspaceError = normalizeIpcError(err);
+      return false;
+    } finally {
+      this.executionBusy = false;
     }
   }
 
@@ -694,32 +1016,6 @@ class StudioState {
       return false;
     } finally {
       this.executionBusy = false;
-    }
-  }
-
-  completeExecution(
-    status: "completed" | "cancelled",
-    statusMessage?: string | null
-  ): void {
-    const job = this.executionJob;
-    if (!job) return;
-    this.executionJob = {
-      ...job,
-      phase: status,
-      paused: false,
-      cancel_requested: status === "cancelled" ? true : job.cancel_requested,
-      status_message:
-        statusMessage ??
-        (status === "completed"
-          ? "Execution complete. Safe can now be closed."
-          : "Execution cancelled and drained. Safe can now be closed."),
-    };
-    if (this.activeLease) {
-      this.activeLease = {
-        ...this.activeLease,
-        active_operation: null,
-        cancel_requested: false,
-      };
     }
   }
 
@@ -772,24 +1068,9 @@ class StudioState {
     }
   }
 
-  private syncWorkbenchSelection(): void {
-    const filtered = filterPreviewMessages(
-      this.previewMessages,
-      this.workbenchFilters,
-      this.sparedMessageIds
-    );
-    const sparedSet = new Set(this.sparedMessageIds);
-    this.previewMessageIds = filtered.map((m) => m.id);
-    this.selectedMessageIds = filtered
-      .filter((m) => !isMessageSpared(m, sparedSet, this.workbenchFilters.protect_pinned))
-      .map((m) => m.id);
-    this.activeFilters = { ...this.workbenchFilters };
-  }
-
   setPreviewMessages(messages: MessagePreviewItem[]): void {
     this.previewMessages = [...messages];
     this.sparedMessageIds = [];
-    this.syncWorkbenchSelection();
   }
 
   updateWorkbenchFilters(patch: Partial<WorkbenchFilters>): void {
@@ -802,7 +1083,6 @@ class StudioState {
       next.protect_pinned = true;
     }
     this.workbenchFilters = next;
-    this.syncWorkbenchSelection();
   }
 
   setProtectPinnedUnlocked(unlocked: boolean): void {
@@ -813,7 +1093,6 @@ class StudioState {
         protect_pinned: true,
       };
     }
-    this.syncWorkbenchSelection();
   }
 
   setAdvancedDrawerOpen(open: boolean): void {
@@ -823,7 +1102,6 @@ class StudioState {
   resetWorkbenchFilters(): void {
     this.protectPinnedUnlocked = false;
     this.workbenchFilters = createDefaultWorkbenchFilters();
-    this.syncWorkbenchSelection();
   }
 
   toggleSpareMessage(messageId: string): void {
@@ -836,7 +1114,6 @@ class StudioState {
     } else {
       this.sparedMessageIds = [...this.sparedMessageIds, messageId];
     }
-    this.syncWorkbenchSelection();
   }
 
   spareAllShown(): void {
@@ -850,7 +1127,6 @@ class StudioState {
       merged.add(msg.id);
     }
     this.sparedMessageIds = Array.from(merged);
-    this.syncWorkbenchSelection();
   }
 
   includeAllShown(): void {
@@ -862,7 +1138,6 @@ class StudioState {
       ).map((m) => m.id)
     );
     this.sparedMessageIds = this.sparedMessageIds.filter((id) => !shownIds.has(id));
-    this.syncWorkbenchSelection();
   }
 
   selectChannel(channelId: string): void {
@@ -872,9 +1147,11 @@ class StudioState {
     this.workbenchFilters = createDefaultWorkbenchFilters();
     this.previewMessages = [];
     this.sparedMessageIds = [];
-    this.previewMessageIds = [];
-    this.selectedMessageIds = [];
-    this.activeFilters = {};
+    this.scanNextBefore = null;
+    this.scanExhausted = false;
+    this.scanPagesFetched = 0;
+    this.scanError = null;
+    this.closeSafeConfirmPending = false;
   }
 
   selectThread(parentChannelId: string | null, threadId: string): void {
@@ -884,112 +1161,133 @@ class StudioState {
     this.workbenchFilters = createDefaultWorkbenchFilters();
     this.previewMessages = [];
     this.sparedMessageIds = [];
-    this.previewMessageIds = [];
-    this.selectedMessageIds = [];
-    this.activeFilters = {};
+    this.scanNextBefore = null;
+    this.scanExhausted = false;
+    this.scanPagesFetched = 0;
+    this.scanError = null;
+    this.closeSafeConfirmPending = false;
   }
 
   /**
-   * `lease_epoch`-fenced IPC event handler. Rejects any event missing an active lease
-   * or carrying a mismatched `lease_epoch`, `guild_id`, or `context_id`.
+   * `(lease_epoch, guild_id, channel_id)`-fenced handler for backend `"harvest_progress"` events.
    */
-  handleLeaseEvent(event: LeaseScopedEventPayload): boolean {
+  handleHarvestProgress(progress: HarvestProgress): boolean {
     const lease = this.activeLease;
-    if (!lease) {
+    const job = this.executionJob;
+    if (!lease || !job) {
       this.staleEventCount += 1;
       return false;
     }
     if (
-      event.lease_epoch !== lease.lease_epoch ||
-      event.guild_id !== lease.guild_id ||
-      (event.context_id !== undefined && event.context_id !== lease.context_id)
+      progress.lease_epoch !== lease.lease_epoch ||
+      progress.guild_id !== lease.guild_id ||
+      progress.channel_id !== job.target_channel_id ||
+      job.lease_epoch !== lease.lease_epoch
     ) {
       this.staleEventCount += 1;
       return false;
     }
 
-    if (event.kind === "lease_status") {
-      this.activeLease = {
-        ...lease,
-        active_operation: event.active_operation,
-        cancel_requested: event.cancel_requested,
-      };
-      return true;
-    }
-
-    if (event.kind === "channel_tree") {
-      if (
-        event.tree.lease_epoch !== lease.lease_epoch ||
-        event.tree.guild_id !== lease.guild_id
-      ) {
-        this.staleEventCount += 1;
-        return false;
-      }
-      this.channelTree = event.tree;
-      if (event.tree.bot_username) {
-        this.botUsername = event.tree.bot_username;
-      }
-      return true;
-    }
-
-    if (event.kind === "bot_identity") {
-      this.botUsername = event.bot_username;
-      return true;
-    }
-
-    if (event.kind === "execution_progress") {
-      const job = this.executionJob;
-      if (!job) {
-        this.staleEventCount += 1;
-        return false;
-      }
-      if (job.lease_epoch !== lease.lease_epoch) {
-        this.staleEventCount += 1;
-        return false;
-      }
-      const nextPhase = event.phase;
-      const nextPrev =
-        nextPhase === "downloading" || nextPhase === "purging"
-          ? nextPhase
-          : job.previous_phase;
-      this.executionJob = {
-        ...job,
-        phase: nextPhase,
-        previous_phase: nextPrev,
-        downloaded_messages: event.downloaded_messages,
-        purged_messages: event.purged_messages,
-        failed_messages: event.failed_messages,
-        downloaded_attachments: event.downloaded_attachments,
-        paused: nextPhase === "paused",
-        cancel_requested:
-          nextPhase === "draining" || nextPhase === "cancelled"
-            ? true
-            : job.cancel_requested,
-        status_message: event.message ?? job.status_message,
-      };
-      if (nextPhase === "completed" || nextPhase === "cancelled") {
-        this.activeLease = {
-          ...lease,
-          active_operation: null,
-          cancel_requested: false,
-        };
-      } else {
-        const nextOp =
-          nextPhase === "purging" ? "purging_messages" : "harvesting_media";
-        this.activeLease = {
-          ...lease,
-          active_operation: nextOp,
-          cancel_requested:
-            nextPhase === "draining" ? true : lease.cancel_requested,
-        };
-      }
-      return true;
-    }
-
-    return false;
+    const doneAttachments = progress.completed_count + progress.skipped_count;
+    this.executionJob = {
+      ...job,
+      phase: job.cancel_requested ? "draining" : "downloading",
+      previous_phase: "downloading",
+      downloaded_attachments: doneAttachments,
+      total_attachments: Math.max(job.total_attachments, progress.total_attachments),
+      failed_messages: progress.failed_count,
+      status_message: `Downloading media: ${doneAttachments}/${progress.total_attachments} attachments (${progress.failed_count} failed)…`,
+    };
+    return true;
   }
 
-  async closeSafe(): Promise<boolean> {
+  /**
+   * `(lease_epoch, guild_id, channel_id)`-fenced handler for backend `"purge_progress"` events.
+   */
+  handlePurgeProgress(progress: PurgeProgress): boolean {
+    const lease = this.activeLease;
+    const job = this.executionJob;
+    if (!lease || !job) {
+      this.staleEventCount += 1;
+      return false;
+    }
+    if (
+      progress.lease_epoch !== lease.lease_epoch ||
+      progress.guild_id !== lease.guild_id ||
+      progress.channel_id !== job.target_channel_id ||
+      job.lease_epoch !== lease.lease_epoch
+    ) {
+      this.staleEventCount += 1;
+      return false;
+    }
+
+    let nextPhase: ExecutionJobState["phase"] = job.phase;
+    let statusMsg = job.status_message;
+    if (progress.paused) {
+      nextPhase = "paused";
+      statusMsg = "Paused. In-flight requests have settled.";
+    } else if (progress.phase === "archiving_media") {
+      nextPhase = job.cancel_requested ? "draining" : "downloading";
+      statusMsg = `Phase 1: Archiving media (${progress.archived_count + progress.archived_skipped} processed)…`;
+    } else if (
+      progress.phase === "deleting_bulk" ||
+      progress.phase === "deleting_single"
+    ) {
+      nextPhase = job.cancel_requested ? "draining" : "purging";
+      statusMsg = `Phase 2: Purging messages (${progress.deleted_count}/${progress.total_messages})…`;
+    } else if (progress.phase === "completed") {
+      nextPhase = "completed";
+      statusMsg = "Execution complete. Safe can now be closed.";
+    } else if (progress.phase === "cancelled" || progress.phase === "aborted") {
+      nextPhase = "cancelled";
+      statusMsg = "Execution cancelled and drained. Safe can now be closed.";
+    }
+
+    const nextPrev =
+      nextPhase === "downloading" || nextPhase === "purging"
+        ? nextPhase
+        : job.previous_phase;
+
+    this.executionJob = {
+      ...job,
+      phase: nextPhase,
+      previous_phase: nextPrev,
+      downloaded_attachments:
+        progress.archived_count + progress.archived_skipped,
+      purged_messages: progress.deleted_count,
+      failed_messages: progress.failed_count,
+      total_messages: Math.max(job.total_messages, progress.total_messages),
+      paused: progress.paused,
+      cancel_requested:
+        nextPhase === "draining" || nextPhase === "cancelled"
+          ? true
+          : job.cancel_requested,
+      status_message: statusMsg,
+    };
+
+    if (nextPhase === "completed" || nextPhase === "cancelled") {
+      this.activeLease = {
+        ...lease,
+        active_operation: null,
+        cancel_requested: false,
+      };
+    } else {
+      this.activeLease = {
+        ...lease,
+        active_operation:
+          nextPhase === "purging" ? "purging_messages" : "harvesting_media",
+        cancel_requested:
+          nextPhase === "draining" ? true : lease.cancel_requested,
+      };
+    }
+    return true;
+  }
+
+  cancelCloseSafeConfirm(): void {
+    this.closeSafeConfirmPending = false;
+  }
+
+  async closeSafe(force: boolean = false): Promise<boolean> {
     const lease = this.activeLease;
     if (!lease || this.workspaceClosing) return false;
     if (lease.active_operation !== null) {
@@ -1000,6 +1298,12 @@ class StudioState {
       return false;
     }
 
+    if (!force && this.previewMessages.length > 0) {
+      this.closeSafeConfirmPending = true;
+      return false;
+    }
+
+    this.closeSafeConfirmPending = false;
     this.workspaceClosing = true;
     this.workspaceError = null;
     try {
@@ -1020,6 +1324,17 @@ class StudioState {
   // ---- Enrollment Wizard ----
 
   openAddServerWizard(): void {
+    if (this.activeLease !== null) {
+      this.workspaceError = {
+        code: "lease_active",
+        message: "Close the active server safe before adding another server.",
+      };
+      this.hallwayError = {
+        code: "lease_active",
+        message: "Close the active server safe before adding another server.",
+      };
+      return;
+    }
     this.wizardOpen = true;
     this.wizardDoor = "choose";
     this.wizardStep = "guide";
@@ -1088,6 +1403,13 @@ class StudioState {
   }
 
   async verifyToken(rawToken: string): Promise<boolean> {
+    if (this.activeLease !== null) {
+      this.wizardError = {
+        code: "lease_active",
+        message: "Close the active server safe before staging a new bot token.",
+      };
+      return false;
+    }
     this.wizardBusy = true;
     this.wizardError = null;
     try {

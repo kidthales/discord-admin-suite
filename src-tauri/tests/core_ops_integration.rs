@@ -264,6 +264,7 @@ fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base(
         messages: &[msg_a],
         expected_epoch: snap_a.lease_epoch,
         now_unix_ms: NOW_MS,
+        allowed_attachment_ids: None,
     };
     let out_a = harvester::harvest_attachments(
         &cdn,
@@ -283,6 +284,7 @@ fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base(
         messages: std::slice::from_ref(&msg_b),
         expected_epoch: snap_a.lease_epoch,
         now_unix_ms: NOW_MS,
+        allowed_attachment_ids: None,
     };
     let cross_err = harvester::harvest_attachments(
         &cdn,
@@ -309,6 +311,7 @@ fn same_name_servers_stay_strictly_isolated_under_shared_harvest_base(
         messages: &[msg_b],
         expected_epoch: snap_b.lease_epoch,
         now_unix_ms: NOW_MS,
+        allowed_attachment_ids: None,
     };
     let out_b = harvester::harvest_attachments(
         &cdn,

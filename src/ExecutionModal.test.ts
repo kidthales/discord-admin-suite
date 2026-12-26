@@ -221,9 +221,15 @@ describe("execution pure helpers", () => {
 
 describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
   let cancelEpochs: number[] = [];
+  let pauseEpochs: number[] = [];
+  let resumeEpochs: number[] = [];
+  let resolvePurge: ((outcome: unknown) => void) | null = null;
 
   beforeEach(() => {
     cancelEpochs = [];
+    pauseEpochs = [];
+    resumeEpochs = [];
+    resolvePurge = null;
     (
       window as unknown as {
         __TAURI_EVENT_PLUGIN_INTERNALS__?: {
@@ -242,6 +248,24 @@ describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
       if (cmd === "fetch_guild_channel_tree") return ALPHA_TREE;
       if (cmd === "plugin:event|listen") return 1;
       if (cmd === "plugin:event|unlisten") return null;
+      if (cmd === "verify_harvest_directory_writable") return "C:\\archives\\alpha-guild_123456789012344821";
+      if (cmd === "execute_channel_purge") {
+        return new Promise((resolve) => {
+          resolvePurge = resolve;
+        });
+      }
+      if (cmd === "pause_active_purge") {
+        pauseEpochs.push(
+          Number((args as { expectedEpoch?: number })?.expectedEpoch ?? -1)
+        );
+        return true;
+      }
+      if (cmd === "resume_active_purge") {
+        resumeEpochs.push(
+          Number((args as { expectedEpoch?: number })?.expectedEpoch ?? -1)
+        );
+        return true;
+      }
       if (cmd === "request_lease_cancel") {
         cancelEpochs.push(
           Number((args as { expectedEpoch?: number })?.expectedEpoch ?? -1)
@@ -315,8 +339,9 @@ describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
     expect(startBtn).not.toBeDisabled();
 
     await fireEvent.click(startBtn);
-    await tick();
-    expect(screen.getByTestId("execution-progress-view")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-progress-view")).toBeInTheDocument();
+    });
     expect(screen.getByTestId("execution-phase-pill")).toHaveTextContent(
       "DOWNLOADING"
     );
@@ -341,7 +366,7 @@ describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
     expect(screen.getByTestId("execution-start-btn")).not.toBeDisabled();
   });
 
-  it("supports Pause, Resume, Cancel & Drain IPC, and drops stale-epoch execution_progress events", async () => {
+  it("supports Pause, Resume, Cancel & Drain IPC, and drops stale-epoch/foreign-channel purge_progress events", async () => {
     await openTargetAndModal();
 
     await fireEvent.input(screen.getByTestId("execution-confirm-input"), {
@@ -349,39 +374,45 @@ describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
     });
     await tick();
     await fireEvent.click(screen.getByTestId("execution-start-btn"));
-    await tick();
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-progress-view")).toBeInTheDocument();
+    });
 
-    // Valid event matching epoch 3, guild_id, and context_id updates Phase 1 progress.
-    const accepted = studio.handleLeaseEvent({
-      kind: "execution_progress",
+    // Valid event matching (epoch 3, guild_id, channel_id) updates Phase 1 progress.
+    const accepted = studio.handlePurgeProgress({
       lease_epoch: 3,
       guild_id: ALPHA_VAULT.guild_id,
-      context_id: ALPHA_VAULT.context_id,
-      phase: "downloading",
-      downloaded_messages: 1,
-      purged_messages: 0,
-      failed_messages: 0,
-      downloaded_attachments: 1,
-      message: "Downloaded 1 of 2 messages",
+      channel_id: "300000000000000001",
+      phase: "archiving_media",
+      archived_count: 1,
+      archived_skipped: 0,
+      deleted_count: 0,
+      failed_count: 0,
+      total_messages: 2,
+      bulk_eligible_count: 1,
+      single_eligible_count: 1,
+      paused: false,
     });
     await tick();
     expect(accepted).toBe(true);
     expect(screen.getByTestId("phase-download-counts")).toHaveTextContent(
-      "1 / 2 msgs"
+      "1 / 2 attachments"
     );
 
     // Stale-epoch event must be rejected without mutating UI progress.
-    const staleEpoch = studio.handleLeaseEvent({
-      kind: "execution_progress",
+    const staleEpoch = studio.handlePurgeProgress({
       lease_epoch: 2,
       guild_id: ALPHA_VAULT.guild_id,
-      context_id: ALPHA_VAULT.context_id,
-      phase: "purging",
-      downloaded_messages: 2,
-      purged_messages: 2,
-      failed_messages: 0,
-      downloaded_attachments: 2,
-      message: "STALE",
+      channel_id: "300000000000000001",
+      phase: "deleting_bulk",
+      archived_count: 2,
+      archived_skipped: 0,
+      deleted_count: 2,
+      failed_count: 0,
+      total_messages: 2,
+      bulk_eligible_count: 1,
+      single_eligible_count: 1,
+      paused: false,
     });
     expect(staleEpoch).toBe(false);
     expect(studio.staleEventCount).toBe(1);
@@ -389,28 +420,53 @@ describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
     expect(studio.executionJob?.purged_messages).toBe(0);
 
     // Mismatched guild_id event must also be rejected.
-    const wrongGuild = studio.handleLeaseEvent({
-      kind: "execution_progress",
+    const wrongGuild = studio.handlePurgeProgress({
       lease_epoch: 3,
       guild_id: "987654321098769999",
-      context_id: ALPHA_VAULT.context_id,
+      channel_id: "300000000000000001",
       phase: "completed",
-      downloaded_messages: 2,
-      purged_messages: 2,
-      failed_messages: 0,
-      downloaded_attachments: 2,
+      archived_count: 2,
+      archived_skipped: 0,
+      deleted_count: 2,
+      failed_count: 0,
+      total_messages: 2,
+      bulk_eligible_count: 1,
+      single_eligible_count: 1,
+      paused: false,
     });
     expect(wrongGuild).toBe(false);
     expect(studio.staleEventCount).toBe(2);
+
+    // Mismatched channel_id event must also be rejected.
+    const wrongChannel = studio.handlePurgeProgress({
+      lease_epoch: 3,
+      guild_id: ALPHA_VAULT.guild_id,
+      channel_id: "999999999999999999",
+      phase: "completed",
+      archived_count: 2,
+      archived_skipped: 0,
+      deleted_count: 2,
+      failed_count: 0,
+      total_messages: 2,
+      bulk_eligible_count: 1,
+      single_eligible_count: 1,
+      paused: false,
+    });
+    expect(wrongChannel).toBe(false);
+    expect(studio.staleEventCount).toBe(3);
     expect(studio.executionJob?.phase).toBe("downloading");
 
-    // Pause -> Resume -> Cancel & Drain.
+    // Pause -> Resume -> Cancel & Drain invoke real backend IPC commands.
     await fireEvent.click(screen.getByTestId("execution-pause-btn"));
-    await tick();
+    await waitFor(() => {
+      expect(pauseEpochs).toEqual([3]);
+    });
     expect(screen.getByTestId("execution-phase-pill")).toHaveTextContent("PAUSED");
 
     await fireEvent.click(screen.getByTestId("execution-resume-btn"));
-    await tick();
+    await waitFor(() => {
+      expect(resumeEpochs).toEqual([3]);
+    });
     expect(screen.getByTestId("execution-phase-pill")).toHaveTextContent(
       "DOWNLOADING"
     );
@@ -426,22 +482,30 @@ describe("Execution & Confirmation Modal UI + Firewall (MVP 4)", () => {
     expect(screen.getByTestId("close-safe-btn")).toBeDisabled();
 
     // Backend confirms cancelled/drained -> Close Safe unlocks.
-    studio.handleLeaseEvent({
-      kind: "execution_progress",
+    resolvePurge?.({
       lease_epoch: 3,
       guild_id: ALPHA_VAULT.guild_id,
-      context_id: ALPHA_VAULT.context_id,
-      phase: "cancelled",
-      downloaded_messages: 1,
-      purged_messages: 0,
-      failed_messages: 0,
-      downloaded_attachments: 1,
-      message: "Cancelled and drained cleanly.",
+      channel_id: "300000000000000001",
+      dry_run: false,
+      phase1_completed: false,
+      phase1_aborted: true,
+      archived_count: 1,
+      archived_skipped: 0,
+      deleted_count: 0,
+      bulk_deleted_count: 0,
+      single_deleted_count: 0,
+      failed_count: 0,
+      total_messages: 2,
+      bulk_eligible_count: 1,
+      single_eligible_count: 1,
+      failures: [],
+      cancelled: true,
     });
-    await tick();
-    expect(screen.getByTestId("execution-phase-pill")).toHaveTextContent(
-      "CANCELLED"
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId("execution-phase-pill")).toHaveTextContent(
+        "CANCELLED"
+      );
+    });
     expect(screen.getByTestId("close-safe-btn")).not.toBeDisabled();
     await fireEvent.click(screen.getByTestId("execution-done-btn"));
     await tick();

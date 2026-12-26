@@ -33,9 +33,6 @@ pub const GATEWAY_MESSAGE_CONTENT_LIMITED: u64 = 1 << 19;
 pub const MESSAGE_CONTENT_INTENT_MASK: u64 =
     GATEWAY_MESSAGE_CONTENT | GATEWAY_MESSAGE_CONTENT_LIMITED;
 
-/// Discord Developer Portal applications URL for Door A guided setup.
-pub const DEVELOPER_APPLICATIONS_URL: &str = "https://discord.com/developers/applications";
-
 /// Discord OAuth2 bot authorization base URL.
 pub const OAUTH2_AUTHORIZE_URL: &str = "https://discord.com/oauth2/authorize";
 
@@ -286,24 +283,8 @@ impl EnrollmentCandidate {
         })
     }
 
-    pub fn bot_user_id(&self) -> &Snowflake {
-        &self.bot_user_id
-    }
-
-    pub fn bot_username(&self) -> &str {
-        &self.bot_username
-    }
-
     pub fn bot_app_id(&self) -> &Snowflake {
         &self.bot_app_id
-    }
-
-    pub fn application_name(&self) -> Option<&str> {
-        self.application_name.as_deref()
-    }
-
-    pub fn application_flags(&self) -> u64 {
-        self.application_flags
     }
 
     pub fn intent_status(&self) -> MessageContentIntentStatus {
@@ -312,6 +293,17 @@ impl EnrollmentCandidate {
 
     pub fn guilds(&self) -> &[CandidateGuild] {
         &self.guilds
+    }
+
+    /// Returns a `Zeroizing<String>` clone of the staged token for lock-free outbound HTTP probes.
+    pub(crate) fn clone_token_for_probe(&self) -> Zeroizing<String> {
+        self.bot_token.clone()
+    }
+
+    /// Updates application metadata and `Message Content Intent` flags after an operator portal toggle.
+    pub fn update_application_metadata(&mut self, name: Option<String>, flags: u64) {
+        self.application_name = name;
+        self.update_application_flags(flags);
     }
 
     /// Updates the candidate's `Message Content Intent` flags after an operator portal toggle.
@@ -476,15 +468,32 @@ pub fn verify_candidate<T: HttpTransport, C: Clock>(
     )
 }
 
+/// Probes `GET /applications/@me` using a staged token without holding any candidate lock.
+pub fn probe_candidate_intent<T: HttpTransport, C: Clock>(
+    bot_token: &Zeroizing<String>,
+    client: &DiscordRestClient<T, C>,
+) -> Result<(Option<String>, u64), OnboardingError> {
+    let app_body = fetch_endpoint_json(client, "/applications/@me", bot_token)?;
+    let (_app_id, app_name, flags) = parse_application_me_response(&app_body)?;
+    Ok((app_name, flags))
+}
+
+/// Probes `GET /users/@me/guilds` using a staged token without holding any candidate lock.
+pub fn probe_candidate_guilds<T: HttpTransport, C: Clock>(
+    bot_token: &Zeroizing<String>,
+    client: &DiscordRestClient<T, C>,
+) -> Result<Vec<CandidateGuild>, OnboardingError> {
+    let guilds_body = fetch_endpoint_json(client, "/users/@me/guilds", bot_token)?;
+    parse_user_guilds_response(&guilds_body)
+}
+
 /// Re-checks `GET /applications/@me` for an existing ephemeral candidate after portal changes.
 pub fn recheck_candidate_intent<T: HttpTransport, C: Clock>(
     candidate: &mut EnrollmentCandidate,
     client: &DiscordRestClient<T, C>,
 ) -> Result<MessageContentIntentStatus, OnboardingError> {
-    let app_body = fetch_endpoint_json(client, "/applications/@me", &candidate.bot_token)?;
-    let (_app_id, app_name, flags) = parse_application_me_response(&app_body)?;
-    candidate.application_name = app_name;
-    candidate.update_application_flags(flags);
+    let (app_name, flags) = probe_candidate_intent(&candidate.bot_token, client)?;
+    candidate.update_application_metadata(app_name, flags);
     Ok(candidate.intent_status)
 }
 
@@ -493,8 +502,7 @@ pub fn refresh_candidate_guilds<T: HttpTransport, C: Clock>(
     candidate: &mut EnrollmentCandidate,
     client: &DiscordRestClient<T, C>,
 ) -> Result<Vec<CandidateGuild>, OnboardingError> {
-    let guilds_body = fetch_endpoint_json(client, "/users/@me/guilds", &candidate.bot_token)?;
-    let guilds = parse_user_guilds_response(&guilds_body)?;
+    let guilds = probe_candidate_guilds(&candidate.bot_token, client)?;
     candidate.update_guilds(guilds.clone());
     Ok(guilds)
 }

@@ -26,8 +26,9 @@
     event.preventDefault();
     if (studio.maintenance.kind !== "rotate") return;
     const token = newToken.trim();
-    const ok = await studio.submitRotateToken(studio.maintenance.contextId, token);
-    if (ok) {
+    try {
+      await studio.submitRotateToken(studio.maintenance.contextId, token);
+    } finally {
       newToken = "";
     }
   }

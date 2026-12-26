@@ -130,6 +130,10 @@ body {
   color: #fff;
 }
 
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(0.92);
+}
+
 .btn-danger-outline {
   border-color: var(--pt-invalid);
   color: var(--pt-invalid);
@@ -261,6 +265,7 @@ body {
 
 .status-ok {
   color: var(--pt-valid);
+  border-color: var(--pt-valid);
 }
 
 .status-warning {
@@ -330,7 +335,7 @@ body {
   border-radius: var(--pt-border-radius);
   padding: 1.25rem;
   box-shadow: var(--pt-box-shadow);
-  z-index: var(--pt-z-dropdown);
+  z-index: var(--pt-z-modal);
 }
 
 .modal-header {
@@ -1223,19 +1228,11 @@ body {
   height: 0.65rem;
 }
 
-.btn-danger {
-  background: var(--pt-invalid);
-  border-color: var(--pt-invalid);
-  color: #fff;
-}
-
-.btn-danger:hover:not(:disabled) {
-  filter: brightness(0.92);
-}
-
-.status-ok {
-  color: var(--pt-valid);
-  border-color: var(--pt-valid);
+.workbench-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
 }
 
 /* Workspace Section Tabs & Audit Log Tab */

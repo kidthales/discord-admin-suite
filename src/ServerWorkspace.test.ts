@@ -249,21 +249,14 @@ describe("Single-Safe Server Workspace (MVP 2)", () => {
 
     // Seed workspace slices to confirm Close Safe wipes them all.
     studio.selectChannel("300000000000000001");
-    studio.previewMessageIds = ["m1", "m2"];
-    studio.selectedMessageIds = ["m1"];
-    studio.activeFilters = { media_type: "image" };
+    studio.updateWorkbenchFilters({ media_type: "image" });
 
-    // Activate a job via lease_epoch-fenced event -> Close Safe hard-disabled.
-    expect(
-      studio.handleLeaseEvent({
-        kind: "lease_status",
-        lease_epoch: 1,
-        guild_id: ALPHA_VAULT.guild_id,
-        context_id: ALPHA_VAULT.context_id,
-        active_operation: "purging_messages",
-        cancel_requested: false,
-      })
-    ).toBe(true);
+    // Activate a job -> Close Safe hard-disabled.
+    studio.activeLease = {
+      ...ALPHA_LEASE,
+      active_operation: "purging_messages",
+      cancel_requested: false,
+    };
     await tick();
 
     const closeBtn = screen.getByTestId("close-safe-btn");
@@ -272,16 +265,11 @@ describe("Single-Safe Server Workspace (MVP 2)", () => {
     expect(closeCalls).toEqual([]);
 
     // Complete job -> Close Safe unlocks and wipes workspace state on exit.
-    expect(
-      studio.handleLeaseEvent({
-        kind: "lease_status",
-        lease_epoch: 1,
-        guild_id: ALPHA_VAULT.guild_id,
-        context_id: ALPHA_VAULT.context_id,
-        active_operation: null,
-        cancel_requested: false,
-      })
-    ).toBe(true);
+    studio.activeLease = {
+      ...ALPHA_LEASE,
+      active_operation: null,
+      cancel_requested: false,
+    };
     await tick();
 
     expect(closeBtn).not.toBeDisabled();
@@ -296,12 +284,11 @@ describe("Single-Safe Server Workspace (MVP 2)", () => {
     expect(studio.selectedChannelId).toBeNull();
     expect(studio.selectedThreadId).toBeNull();
     expect(studio.botUsername).toBeNull();
-    expect(studio.previewMessageIds).toEqual([]);
-    expect(studio.selectedMessageIds).toEqual([]);
-    expect(studio.activeFilters).toEqual({});
+    expect(studio.previewMessages).toEqual([]);
+    expect(studio.sparedMessageIds).toEqual([]);
   });
 
-  it("rejects stale-epoch, foreign-guild, and foreign-context IPC events and stale channel tree fetches", async () => {
+  it("rejects stale-epoch, foreign-guild, and foreign-channel progress events and stale channel tree fetches", async () => {
     let resolveTree!: (tree: GuildChannelTree) => void;
     mockIPC((cmd) => {
       if (cmd === "list_vaults") return [ALPHA_VAULT];
@@ -316,41 +303,73 @@ describe("Single-Safe Server Workspace (MVP 2)", () => {
 
     await studio.loadVaults();
     await studio.openSafe(ALPHA_VAULT.context_id);
+    studio.executionJob = {
+      mode: "download_only",
+      phase: "downloading",
+      previous_phase: "downloading",
+      target_channel_id: "300000000000000001",
+      target_channel_name: "general",
+      guild_id: ALPHA_VAULT.guild_id,
+      guild_name: ALPHA_VAULT.guild_name,
+      guild_last4: "4821",
+      lease_epoch: 1,
+      audit_log_reason: "",
+      total_messages: 1,
+      downloaded_messages: 0,
+      purged_messages: 0,
+      failed_messages: 0,
+      total_attachments: 1,
+      downloaded_attachments: 0,
+      paused: false,
+      cancel_requested: false,
+      status_message: null,
+    };
 
     // Reject stale epoch event.
     expect(
-      studio.handleLeaseEvent({
-        kind: "bot_identity",
+      studio.handleHarvestProgress({
         lease_epoch: 99,
         guild_id: ALPHA_VAULT.guild_id,
-        context_id: ALPHA_VAULT.context_id,
-        bot_username: "StaleBot",
+        channel_id: "300000000000000001",
+        completed_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        total_attachments: 1,
+        bytes_written: 128,
+        current_attachment_id: "1",
       })
     ).toBe(false);
 
     // Reject foreign guild event.
     expect(
-      studio.handleLeaseEvent({
-        kind: "bot_identity",
+      studio.handleHarvestProgress({
         lease_epoch: 1,
         guild_id: BETA_VAULT.guild_id,
-        context_id: ALPHA_VAULT.context_id,
-        bot_username: "ForeignGuildBot",
+        channel_id: "300000000000000001",
+        completed_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        total_attachments: 1,
+        bytes_written: 128,
+        current_attachment_id: "1",
       })
     ).toBe(false);
 
-    // Reject foreign context event.
+    // Reject foreign channel event.
     expect(
-      studio.handleLeaseEvent({
-        kind: "bot_identity",
+      studio.handleHarvestProgress({
         lease_epoch: 1,
         guild_id: ALPHA_VAULT.guild_id,
-        context_id: BETA_VAULT.context_id,
-        bot_username: "ForeignContextBot",
+        channel_id: "999999999999999999",
+        completed_count: 1,
+        skipped_count: 0,
+        failed_count: 0,
+        total_attachments: 1,
+        bytes_written: 128,
+        current_attachment_id: "1",
       })
     ).toBe(false);
 
-    expect(studio.botUsername).toBe("AlphaVaultBot");
     expect(studio.staleEventCount).toBe(3);
 
     // Resolve the in-flight channel tree with a mismatched guild/epoch -> discarded.

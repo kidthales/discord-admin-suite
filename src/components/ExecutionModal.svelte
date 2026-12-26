@@ -39,7 +39,7 @@
     vault?.guild_name ?? (guildId ? `Guild •${guildLast4(guildId)}` : "Server")
   );
   const last4 = $derived(guildId ? guildLast4(guildId) : "----");
-  const accent = $derived(guildId ? guildAccentColor(guildId) : "#4477BB");
+  const accent = $derived(guildId ? guildAccentColor(guildId) : "#3366AA");
 
   const mode = $derived(studio.executionMode);
   const modeOption = $derived(getExecutionModeOption(mode));
@@ -48,8 +48,15 @@
   const missingManageMessages = $derived(
     target.missingPermissions.includes("MANAGE_MESSAGES")
   );
+  const missingReadPerms = $derived(
+    target.missingPermissions.filter(
+      (p) =>
+        p === "VIEW_CHANNEL" || p === "READ_MESSAGE_HISTORY" || p === "CONNECT"
+    )
+  );
   const purgePermissionBlocked = $derived(
-    modeOption.purges_messages && missingManageMessages
+    (modeOption.purges_messages && missingManageMessages) ||
+      missingReadPerms.length > 0
   );
 
   const eta = $derived(
@@ -122,10 +129,10 @@
     studio.closeExecutionModal();
   }
 
-  function handleStart(event: Event): void {
+  async function handleStart(event: Event): Promise<void> {
     event.preventDefault();
     if (!canStart) return;
-    const ok = studio.startExecution({
+    const ok = await studio.startExecution({
       mode,
       channelId: target.id,
       channelName: target.name,
@@ -262,26 +269,28 @@
 
           <footer class="modal-footer execution-controls">
             {#if !isJobFinished}
-              {#if job.phase === "paused"}
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  onclick={() => studio.resumeExecution()}
-                  disabled={job.cancel_requested}
-                  data-testid="execution-resume-btn"
-                >
-                  Resume
-                </button>
-              {:else}
-                <button
-                  type="button"
-                  class="btn btn-secondary"
-                  onclick={() => studio.pauseExecution()}
-                  disabled={job.phase === "draining"}
-                  data-testid="execution-pause-btn"
-                >
-                  Pause
-                </button>
+              {#if job.mode !== "download_only"}
+                {#if job.phase === "paused"}
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    onclick={() => void studio.resumeExecution()}
+                    disabled={job.cancel_requested || studio.executionBusy}
+                    data-testid="execution-resume-btn"
+                  >
+                    Resume
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    onclick={() => void studio.pauseExecution()}
+                    disabled={job.phase === "draining" || studio.executionBusy}
+                    data-testid="execution-pause-btn"
+                  >
+                    Pause
+                  </button>
+                {/if}
               {/if}
 
               <button
@@ -347,9 +356,14 @@
           {#if purgePermissionBlocked}
             <div class="banner banner-error" role="alert" data-testid="execution-perm-blocked">
               <p>
-                <strong>Missing MANAGE_MESSAGES:</strong> this bot cannot purge
-                messages in #{target.name.replace(/^#/, "")}. Switch to
-                <strong>Download Media Only</strong> or grant permission in Discord.
+                {#if missingReadPerms.length > 0}
+                  <strong>Missing {missingReadPerms.join(", ")}:</strong> this bot cannot access
+                  messages in #{target.name.replace(/^#/, "")}. Grant channel read permissions in Discord.
+                {:else}
+                  <strong>Missing MANAGE_MESSAGES:</strong> this bot cannot purge
+                  messages in #{target.name.replace(/^#/, "")}. Switch to
+                  <strong>Download Media Only</strong> or grant permission in Discord.
+                {/if}
               </p>
             </div>
           {/if}

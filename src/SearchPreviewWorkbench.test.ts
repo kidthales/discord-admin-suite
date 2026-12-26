@@ -308,7 +308,7 @@ describe("Unified Search & Preview Workbench UI (MVP 3)", () => {
     // Direct store mutation attempt while locked must fail-closed to true.
     studio.updateWorkbenchFilters({ protect_pinned: false });
     expect(studio.workbenchFilters.protect_pinned).toBe(true);
-    expect(studio.selectedMessageIds).not.toContain("m-pinned-img");
+    expect(pinnedCardSpare).toBeChecked();
 
     // Unlock override -> operator can now uncheck Protect Pinned.
     await fireEvent.click(screen.getByTestId("toggle-pinned-lock-btn"));
@@ -318,14 +318,14 @@ describe("Unified Search & Preview Workbench UI (MVP 3)", () => {
     await tick();
 
     expect(studio.workbenchFilters.protect_pinned).toBe(false);
-    expect(studio.selectedMessageIds).toContain("m-pinned-img");
     expect(pinnedCardSpare).not.toBeDisabled();
+    expect(pinnedCardSpare).not.toBeChecked();
 
     // Re-lock ON immediately restores protection.
     await fireEvent.click(screen.getByTestId("toggle-pinned-lock-btn"));
     await tick();
     expect(studio.workbenchFilters.protect_pinned).toBe(true);
-    expect(studio.selectedMessageIds).not.toContain("m-pinned-img");
+    expect(pinnedCardSpare).toBeChecked();
   });
 
   it("filters via primary bar chips, custom date picker, author selectors, collapsible Advanced drawer, and individual spare checkboxes", async () => {
@@ -385,13 +385,15 @@ describe("Unified Search & Preview Workbench UI (MVP 3)", () => {
     expect(screen.getByTestId("preview-card-m-old-file")).toBeInTheDocument();
     expect(screen.queryByTestId("preview-card-m-bot-vid")).not.toBeInTheDocument();
 
-    // Individual spare checkbox updates targeted/spared state and Close Safe wipes everything.
+    // Individual spare checkbox updates targeted/spared state, and Close Safe prompts before discarding preview.
     await fireEvent.click(screen.getByTestId("spare-checkbox-m-old-file"));
     await tick();
     expect(studio.sparedMessageIds).toContain("m-old-file");
-    expect(studio.selectedMessageIds).not.toContain("m-old-file");
 
     await fireEvent.click(screen.getByTestId("close-safe-btn"));
+    await tick();
+    expect(screen.getByTestId("close-safe-confirm-banner")).toBeInTheDocument();
+    await fireEvent.click(screen.getByTestId("close-safe-confirm-btn"));
     await waitFor(() => {
       expect(studio.activeView).toBe("hallway");
     });

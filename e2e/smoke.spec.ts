@@ -103,6 +103,75 @@ test("navigates Vault Hallway to Single-Safe Workspace with •<last4> badge and
         if (cmd === "fetch_guild_channel_tree") return tree;
         if (cmd === "plugin:event|listen") return 1;
         if (cmd === "plugin:event|unlisten") return null;
+        if (cmd === "scan_channel_messages") {
+          return {
+            lease_epoch: 1,
+            guild_id: vault.guild_id,
+            channel_id: "300000000000000001",
+            channel_name: "general",
+            matched_messages: [
+              {
+                id: "900000000000000001",
+                channel_id: "300000000000000001",
+                author: {
+                  id: "500000000000000001",
+                  username: "alice",
+                  global_name: "Alice",
+                  bot: false,
+                },
+                content: "E2E scanned message",
+                timestamp: new Date().toISOString(),
+                pinned: false,
+                attachments: [
+                  {
+                    id: "800000000000000001",
+                    filename: "photo.png",
+                    content_type: "image/png",
+                    size: 1024,
+                    url: "https://cdn.discordapp.com/attachments/300/800/photo.png",
+                  },
+                ],
+                reactions: [],
+                type: 0,
+              },
+            ],
+            matched_attachment_ids: {
+              "900000000000000001": ["800000000000000001"],
+            },
+            filter_stats: {
+              total_scanned: 1,
+              kept_recent: 0,
+              excluded_pinned: 0,
+              excluded_date: 0,
+              excluded_author: 0,
+              excluded_reaction: 0,
+              excluded_regex: 0,
+              excluded_attachments: 0,
+              matched_messages: 1,
+              matched_attachments: 1,
+            },
+            pages_fetched: 1,
+            exhausted: true,
+            next_before: null,
+          };
+        }
+        if (cmd === "verify_harvest_directory_writable") {
+          return "C:\\archives\\alpha-guild_123456789012344821";
+        }
+        if (cmd === "harvest_channel_media") {
+          return {
+            lease_epoch: 1,
+            guild_id: vault.guild_id,
+            channel_id: "300000000000000001",
+            manifest_path: "C:\\archives\\alpha-guild_123456789012344821\\manifest.json",
+            downloaded_count: 1,
+            skipped_count: 0,
+            failed_count: 0,
+            bytes_written: 1024,
+            failures: [],
+            cancelled: false,
+          };
+        }
         if (cmd === "request_lease_cancel") return true;
         if (cmd === "close_vault_lease") {
           return {
@@ -130,4 +199,13 @@ test("navigates Vault Hallway to Single-Safe Workspace with •<last4> badge and
   await expect(page.getByTestId("search-preview-workbench")).toBeVisible();
   // With 0 loaded preview messages, Execute Action button is safely disabled.
   await expect(page.getByTestId("open-execution-modal-btn")).toBeDisabled();
+
+  // Trigger Scan Channel -> loads preview card -> enables Execute Action -> completes Download Media Only.
+  await page.getByTestId("scan-channel-btn").click();
+  await expect(page.getByTestId("preview-card-900000000000000001")).toBeVisible();
+  await expect(page.getByTestId("open-execution-modal-btn")).toBeEnabled();
+  await page.getByTestId("open-execution-modal-btn").click();
+  await page.getByTestId("mode-radio-download_only").click();
+  await page.getByTestId("execution-start-btn").click();
+  await expect(page.getByTestId("execution-phase-pill")).toHaveText("COMPLETED");
 });
