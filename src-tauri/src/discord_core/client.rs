@@ -452,7 +452,18 @@ struct BucketState {
     limit: Option<u32>,
     remaining: Option<u32>,
     reset_at: Option<Instant>,
+    in_flight: usize,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct SlotReservation {
+    reserved_bucket: bool,
+    tracked_in_flight: bool,
+}
+
+/// Bounded fallback cooldown used when Discord returns `x-ratelimit-remaining: 0`
+/// without a valid `x-ratelimit-reset-after` header.
+const FALLBACK_RESET_AFTER_MS: u64 = 1_000 + RETRY_AFTER_JITTER_MS;
 
 #[derive(Debug, Default)]
 struct GlobalQuotaState {
@@ -838,7 +849,8 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         let before = guard.buckets.len();
         guard.buckets.retain(|id, state| {
             let is_channel_bucket = id.major_param().starts_with("channel:");
-            let expired = state.reset_at.is_some_and(|reset_at| now >= reset_at);
+            let expired = state.in_flight == 0
+                && state.reset_at.is_none_or(|reset_at| now >= reset_at);
             !(is_channel_bucket && expired)
         });
         let remaining_buckets = guard.buckets.keys().cloned().collect::<std::collections::HashSet<_>>();
@@ -901,20 +913,18 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
     ) -> Result<HttpResponse, ClientError> {
         let mut attempts = 0usize;
         loop {
-            let reserved_bucket = self.acquire_slot(bucket_key)?;
+            let reservation = self.acquire_slot(bucket_key)?;
             let response = match self.transport.execute(request) {
                 Ok(resp) => resp,
                 Err(err) => {
-                    if reserved_bucket {
-                        self.release_unused_bucket_slot(bucket_key);
-                    }
+                    self.release_unused_bucket_slot(bucket_key, reservation);
                     return Err(ClientError::Transport(err));
                 }
             };
             let now = self.clock.now();
 
             let (retry_delay, breaker_err) =
-                self.record_response(bucket_key, &response, now)?;
+                self.record_response(bucket_key, reservation, &response, now)?;
 
             if let Some(err) = breaker_err {
                 return Err(err);
@@ -939,22 +949,27 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         }
     }
 
-    fn release_unused_bucket_slot(&self, bucket_key: &GovernedKey) {
+    fn release_unused_bucket_slot(&self, bucket_key: &GovernedKey, reservation: SlotReservation) {
         if let Ok(mut guard) = self.state.lock() {
             let bucket_id = resolve_bucket_id(&guard.route_hashes, bucket_key);
             if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
-                if let Some(rem) = bucket.remaining {
-                    let restored = rem.saturating_add(1);
-                    bucket.remaining = Some(match bucket.limit {
-                        Some(limit) => restored.min(limit),
-                        None => restored,
-                    });
+                if reservation.tracked_in_flight {
+                    bucket.in_flight = bucket.in_flight.saturating_sub(1);
+                }
+                if reservation.reserved_bucket {
+                    if let Some(rem) = bucket.remaining {
+                        let restored = rem.saturating_add(1);
+                        bucket.remaining = Some(match bucket.limit {
+                            Some(limit) => restored.min(limit),
+                            None => restored,
+                        });
+                    }
                 }
             }
         }
     }
 
-    fn acquire_slot(&self, bucket_key: &GovernedKey) -> Result<bool, ClientError> {
+    fn acquire_slot(&self, bucket_key: &GovernedKey) -> Result<SlotReservation, ClientError> {
         loop {
             let wait = {
                 let now = self.clock.now();
@@ -1007,15 +1022,24 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                             wait_needed = wait_needed.max(reset_at.saturating_duration_since(now));
                         }
                     } else if bucket.remaining == Some(0) {
-                        // A concurrent in-flight caller reserved the last slot of a freshly-reset
-                        // window and has not yet recorded response headers.
-                        wait_needed = wait_needed.max(Duration::from_millis(25));
+                        if bucket.in_flight > 0 {
+                            // A concurrent in-flight caller reserved the last slot of a freshly-reset
+                            // window and has not yet recorded response headers.
+                            wait_needed = wait_needed.max(Duration::from_millis(25));
+                        } else {
+                            // No in-flight caller and no reset_at: recover unconfirmed state
+                            // rather than livelocking on a headerless/unconfirmed reservation.
+                            bucket.remaining = bucket.limit;
+                        }
                     }
                 }
 
                 if wait_needed.is_zero() {
                     let mut reserved_bucket = false;
+                    let mut tracked_in_flight = false;
                     if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
+                        bucket.in_flight = bucket.in_flight.saturating_add(1);
+                        tracked_in_flight = true;
                         if let Some(rem) = bucket.remaining {
                             if rem > 0 {
                                 bucket.remaining = Some(rem - 1);
@@ -1028,7 +1052,10 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                         .entry(bucket_key.owner.clone())
                         .or_default();
                     global.recent_requests.push_back(now);
-                    return Ok(reserved_bucket);
+                    return Ok(SlotReservation {
+                        reserved_bucket,
+                        tracked_in_flight,
+                    });
                 }
                 wait_needed
             };
@@ -1040,6 +1067,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
     fn record_response(
         &self,
         bucket_key: &GovernedKey,
+        reservation: SlotReservation,
         response: &HttpResponse,
         now: Instant,
     ) -> Result<(Option<Duration>, Option<ClientError>), ClientError> {
@@ -1061,7 +1089,13 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             };
             let route_id = BucketId::Route(bucket_key.clone());
             if let Some(prev) = guard.buckets.remove(&route_id) {
-                guard.buckets.entry(hash_id).or_insert(prev);
+                guard
+                    .buckets
+                    .entry(hash_id)
+                    .and_modify(|existing| {
+                        existing.in_flight = existing.in_flight.saturating_add(prev.in_flight);
+                    })
+                    .or_insert(prev);
             }
             guard
                 .route_hashes
@@ -1069,6 +1103,12 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         }
 
         let bucket_id = resolve_bucket_id(&guard.route_hashes, bucket_key);
+        if reservation.tracked_in_flight {
+            if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
+                bucket.in_flight = bucket.in_flight.saturating_sub(1);
+            }
+        }
+
         let limit = parse_u32_header(response, "x-ratelimit-limit");
         let remaining = parse_u32_header(response, "x-ratelimit-remaining");
         let reset_after_ms = response
@@ -1082,9 +1122,35 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             }
             if let Some(r) = remaining {
                 bucket.remaining = Some(r);
+            } else if reservation.reserved_bucket && bucket.reset_at.is_none() && reset_after_ms.is_none() {
+                if let Some(rem) = bucket.remaining {
+                    let restored = rem.saturating_add(1);
+                    bucket.remaining = Some(match bucket.limit {
+                        Some(l) => restored.min(l),
+                        None => restored,
+                    });
+                }
             }
             if let Some(ms) = reset_after_ms {
                 bucket.reset_at = now.checked_add(Duration::from_millis(ms));
+            } else if bucket.remaining == Some(0)
+                && bucket.reset_at.is_none_or(|reset_at| now >= reset_at)
+            {
+                bucket.reset_at = now.checked_add(Duration::from_millis(FALLBACK_RESET_AFTER_MS));
+            }
+        } else if reservation.reserved_bucket {
+            // Headerless response (e.g. Cloudflare 502/503/504 or edge 401/404): restore the
+            // unconfirmed optimistic reservation so remaining never stays pinned at 0 without a reset_at.
+            if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
+                if bucket.reset_at.is_none() {
+                    if let Some(rem) = bucket.remaining {
+                        let restored = rem.saturating_add(1);
+                        bucket.remaining = Some(match bucket.limit {
+                            Some(l) => restored.min(l),
+                            None => restored,
+                        });
+                    }
+                }
             }
         }
 
@@ -1861,12 +1927,142 @@ mod tests {
         .into();
 
         // First acquire_slot consumes remaining 1 -> 0 without sleeping.
-        assert!(client.acquire_slot(&key).map_err(|e| e.to_string())?);
+        assert!(
+            client
+                .acquire_slot(&key)
+                .map_err(|e| e.to_string())?
+                .reserved_bucket
+        );
         assert!(clock.sleeps().is_empty());
 
         // Second acquire_slot observes remaining == 0 and sleeps until reset_at before proceeding.
-        assert!(client.acquire_slot(&key).map_err(|e| e.to_string())?);
+        assert!(
+            client
+                .acquire_slot(&key)
+                .map_err(|e| e.to_string())?
+                .reserved_bucket
+        );
         assert_eq!(clock.sleeps(), vec![Duration::from_millis(1150)]);
+        Ok(())
+    }
+
+    #[test]
+    fn headerless_post_reset_responses_do_not_livelock_limit_one_bucket() -> Result<(), String> {
+        let sf = |raw: &str| Snowflake::parse(raw).map_err(|e| e.to_string());
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        // Prime bucket with limit=1, remaining=0, reset_after=0.5s (650ms with jitter).
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-limit", "1"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", "0.5"),
+            ],
+            "{}",
+        );
+        // Post-reset upstream Cloudflare 502 with zero rate-limit headers.
+        transport.push_response(502, vec![], "Bad Gateway");
+        // Subsequent headerless 200 responses must also make immediate progress.
+        transport.push_response(200, vec![], "{}");
+        transport.push_response(200, vec![], "{}");
+
+        let client = DiscordRestClient::new(transport, clock.clone(), GovernorConfig::default())
+            .map_err(|e| e.to_string())?;
+        let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let req = simple_request(
+            "GET /channels/{channel_id}/messages",
+            &format!("/channels/{CHAN_1}/messages"),
+            MajorParam::Channel(sf(CHAN_1)?),
+            Some(GUILD_A),
+            epoch,
+        )?;
+
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            502
+        );
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(clock.sleeps(), vec![Duration::from_millis(650)]);
+        Ok(())
+    }
+
+    #[test]
+    fn remaining_zero_without_reset_after_uses_bounded_fallback_cooldown() -> Result<(), String> {
+        let sf = |raw: &str| Snowflake::parse(raw).map_err(|e| e.to_string());
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        // Response 1: remaining=0 with missing x-ratelimit-reset-after.
+        transport.push_response(
+            200,
+            vec![("x-ratelimit-limit", "1"), ("x-ratelimit-remaining", "0")],
+            "{}",
+        );
+        // Response 2: remaining=0 with malformed x-ratelimit-reset-after.
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-limit", "1"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", "not-a-float"),
+            ],
+            "{}",
+        );
+        // Response 3: headerless 200 succeeds after bounded fallback sleep.
+        transport.push_response(200, vec![], "{}");
+
+        let client = DiscordRestClient::new(transport, clock.clone(), GovernorConfig::default())
+            .map_err(|e| e.to_string())?;
+        let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let req = simple_request(
+            "GET /channels/{channel_id}/messages",
+            &format!("/channels/{CHAN_1}/messages"),
+            MajorParam::Channel(sf(CHAN_1)?),
+            Some(GUILD_A),
+            epoch,
+        )?;
+
+        for _ in 0..3 {
+            assert_eq!(
+                client
+                    .execute_authorized(lease, &req)
+                    .map_err(|e| e.to_string())?
+                    .status,
+                200
+            );
+        }
+        assert_eq!(
+            clock.sleeps(),
+            vec![
+                Duration::from_millis(FALLBACK_RESET_AFTER_MS),
+                Duration::from_millis(FALLBACK_RESET_AFTER_MS),
+            ]
+        );
         Ok(())
     }
 

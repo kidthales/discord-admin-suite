@@ -179,11 +179,19 @@ pub struct PermissionOverwrite {
     pub deny: u64,
 }
 
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
+
 /// Guild-scoped channel or active thread descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuildChannel {
     pub id: Snowflake,
     pub guild_id: Snowflake,
+    #[serde(default, deserialize_with = "deserialize_nullable_string")]
     pub name: String,
     #[serde(alias = "type")]
     pub channel_type: u8,
@@ -1217,6 +1225,24 @@ mod tests {
         let voice_perms = &tree.categories[0].channels[0].permissions;
         assert!(!voice_perms.can_read_history);
         assert!(voice_perms.missing_for_scan.contains(&"CONNECT".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn guild_channel_deserializes_null_and_omitted_name_as_empty_string() -> Result<(), String> {
+        let null_name_json = format!(
+            r#"{{"id":"{CHAN_GENERAL}","guild_id":"{GUILD_A}","name":null,"type":0,"position":1}}"#
+        );
+        let null_chan: GuildChannel =
+            serde_json::from_str(&null_name_json).map_err(|e| e.to_string())?;
+        assert_eq!(null_chan.name, "");
+
+        let omitted_name_json = format!(
+            r#"{{"id":"{CHAN_GENERAL}","guild_id":"{GUILD_A}","type":0,"position":1}}"#
+        );
+        let omitted_chan: GuildChannel =
+            serde_json::from_str(&omitted_name_json).map_err(|e| e.to_string())?;
+        assert_eq!(omitted_chan.name, "");
         Ok(())
     }
 }

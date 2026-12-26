@@ -144,13 +144,19 @@ impl From<OnboardingError> for IpcError {
     }
 }
 
+#[derive(Default)]
+struct EnrollmentCandidateSlot {
+    generation: u64,
+    candidate: Option<EnrollmentCandidate>,
+}
+
 /// Application state managed by Tauri holding zero-secret registry metadata, the single-active
 /// `LeaseManager`, at most one ephemeral `zeroize` `EnrollmentCandidate`, and the governed
 /// Discord REST v10 client.
 pub struct AppState {
     registry: Arc<VaultRegistry<OsKeyringStore, FileIndexStore>>,
     leases: Arc<Mutex<LeaseManager>>,
-    enrollment_candidate: Arc<Mutex<Option<EnrollmentCandidate>>>,
+    enrollment_candidate: Arc<Mutex<EnrollmentCandidateSlot>>,
     discord_client: Arc<DiscordRestClient<ReqwestTransport>>,
 }
 
@@ -163,7 +169,7 @@ impl AppState {
         Ok(Self {
             registry: Arc::new(VaultRegistry::new(config_dir, OsKeyringStore::default())),
             leases: Arc::new(Mutex::new(LeaseManager::new())),
-            enrollment_candidate: Arc::new(Mutex::new(None)),
+            enrollment_candidate: Arc::new(Mutex::new(EnrollmentCandidateSlot::default())),
             discord_client: Arc::new(discord_client),
         })
     }
@@ -283,6 +289,22 @@ fn rotate_vault_token_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C:
 ) -> Result<ServerVault, IpcError> {
     onboarding::validate_bot_token_shape(new_token.as_str()).map_err(IpcError::from)?;
 
+    // Pre-check active-lease status and vault existence before dispatching outbound Discord probes.
+    {
+        let leases = leases_mutex
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("lease"))?;
+        if let Some(active) = leases.active_snapshot() {
+            if active.context_id == context_id {
+                return Err(IpcError::new(
+                    "lease_active",
+                    "close the active server safe before rotating its bot token",
+                ));
+            }
+        }
+        let _ = registry.get_vault(context_id).map_err(IpcError::from)?;
+    }
+
     // Probe the new token via Discord REST before mutating OS Keyring or vaults.json.
     let candidate = onboarding::verify_candidate(new_token.clone(), client).map_err(IpcError::from)?;
     if !candidate.intent_status().is_enabled() {
@@ -293,7 +315,7 @@ fn rotate_vault_token_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C:
         ));
     }
 
-    // Hold the lease lock across active-lease verification and registry rotation.
+    // Re-verify under the lease lock across active-lease verification and registry rotation.
     let leases = leases_mutex
         .lock()
         .map_err(|_| IpcError::lock_poisoned("lease"))?;
@@ -332,29 +354,59 @@ fn rotate_vault_token_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C:
 
 fn verify_enrollment_candidate_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C: Clock>(
     registry: &VaultRegistry<K, I>,
-    candidate_mutex: &Mutex<Option<EnrollmentCandidate>>,
+    candidate_mutex: &Mutex<EnrollmentCandidateSlot>,
     client: &DiscordRestClient<T, C>,
     raw_token: Zeroizing<String>,
 ) -> Result<EnrollmentCandidateSnapshot, IpcError> {
+    let probe_generation = {
+        let mut slot = candidate_mutex
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.generation
+    };
+
     let candidate = onboarding::verify_candidate(raw_token, client).map_err(IpcError::from)?;
     let existing = registry.list_vaults().map_err(IpcError::from)?;
-    let snapshot = candidate.snapshot(&existing);
+
     let mut slot = candidate_mutex
         .lock()
         .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
-    *slot = Some(candidate);
+    if slot.generation != probe_generation {
+        // Cancelled or superseded while the HTTP probe was in flight: drop & zeroize candidate.
+        drop(candidate);
+        return Err(IpcError::new(
+            "enrollment_cancelled",
+            "enrollment verification was cancelled or superseded while in flight",
+        ));
+    }
+
+    let snapshot = candidate.snapshot(&existing);
+    slot.candidate = Some(candidate);
     Ok(snapshot)
+}
+
+fn clear_enrollment_candidate_inner(
+    candidate_mutex: &Mutex<EnrollmentCandidateSlot>,
+) -> Result<(), IpcError> {
+    let mut slot = candidate_mutex
+        .lock()
+        .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
+    slot.generation = slot.generation.wrapping_add(1);
+    // Dropping the taken EnrollmentCandidate zeroes its Zeroizing<String> token buffer.
+    let _ = slot.candidate.take();
+    Ok(())
 }
 
 fn recheck_enrollment_intent_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C: Clock>(
     registry: &VaultRegistry<K, I>,
-    candidate_mutex: &Mutex<Option<EnrollmentCandidate>>,
+    candidate_mutex: &Mutex<EnrollmentCandidateSlot>,
     client: &DiscordRestClient<T, C>,
 ) -> Result<EnrollmentCandidateSnapshot, IpcError> {
     let mut slot = candidate_mutex
         .lock()
         .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
-    let candidate = slot.as_mut().ok_or_else(|| {
+    let candidate = slot.candidate.as_mut().ok_or_else(|| {
         IpcError::new(
             "no_enrollment_candidate",
             "no ephemeral enrollment candidate is currently staged",
@@ -363,7 +415,7 @@ fn recheck_enrollment_intent_inner<K: KeyringStore, I: IndexStore, T: HttpTransp
 
     if let Err(err) = onboarding::recheck_candidate_intent(candidate, client) {
         if matches!(err, OnboardingError::Unauthorized { status: 401 }) {
-            let _ = slot.take();
+            let _ = slot.candidate.take();
         }
         return Err(IpcError::from(err));
     }
@@ -374,13 +426,13 @@ fn recheck_enrollment_intent_inner<K: KeyringStore, I: IndexStore, T: HttpTransp
 
 fn refresh_enrollment_guilds_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C: Clock>(
     registry: &VaultRegistry<K, I>,
-    candidate_mutex: &Mutex<Option<EnrollmentCandidate>>,
+    candidate_mutex: &Mutex<EnrollmentCandidateSlot>,
     client: &DiscordRestClient<T, C>,
 ) -> Result<EnrollmentCandidateSnapshot, IpcError> {
     let mut slot = candidate_mutex
         .lock()
         .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
-    let candidate = slot.as_mut().ok_or_else(|| {
+    let candidate = slot.candidate.as_mut().ok_or_else(|| {
         IpcError::new(
             "no_enrollment_candidate",
             "no ephemeral enrollment candidate is currently staged",
@@ -389,7 +441,7 @@ fn refresh_enrollment_guilds_inner<K: KeyringStore, I: IndexStore, T: HttpTransp
 
     if let Err(err) = onboarding::refresh_candidate_guilds(candidate, client) {
         if matches!(err, OnboardingError::Unauthorized { status: 401 }) {
-            let _ = slot.take();
+            let _ = slot.candidate.take();
         }
         return Err(IpcError::from(err));
     }
@@ -400,7 +452,7 @@ fn refresh_enrollment_guilds_inner<K: KeyringStore, I: IndexStore, T: HttpTransp
 
 fn confirm_enrollment_guild_inner<K: KeyringStore, I: IndexStore>(
     registry: &VaultRegistry<K, I>,
-    candidate_mutex: &Mutex<Option<EnrollmentCandidate>>,
+    candidate_mutex: &Mutex<EnrollmentCandidateSlot>,
     guild_id: String,
     harvest_base_dir: PathBuf,
     audit_export_dir: PathBuf,
@@ -411,7 +463,7 @@ fn confirm_enrollment_guild_inner<K: KeyringStore, I: IndexStore>(
         let mut slot = candidate_mutex
             .lock()
             .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
-        let staged = slot.as_ref().ok_or_else(|| {
+        let staged = slot.candidate.as_ref().ok_or_else(|| {
             IpcError::new(
                 "no_enrollment_candidate",
                 "no ephemeral enrollment candidate is currently staged",
@@ -428,7 +480,8 @@ fn confirm_enrollment_guild_inner<K: KeyringStore, I: IndexStore>(
         )
         .map_err(IpcError::from)?;
 
-        slot.take().ok_or_else(|| {
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.candidate.take().ok_or_else(|| {
             IpcError::new(
                 "no_enrollment_candidate",
                 "no ephemeral enrollment candidate is currently staged",
@@ -510,26 +563,34 @@ async fn close_vault_lease(
 }
 
 #[tauri::command]
-fn get_active_lease(state: State<'_, AppState>) -> Result<Option<LeaseSnapshot>, IpcError> {
-    let leases = state
-        .leases
-        .lock()
-        .map_err(|_| IpcError::lock_poisoned("lease"))?;
-    Ok(leases.active_snapshot())
+async fn get_active_lease(state: State<'_, AppState>) -> Result<Option<LeaseSnapshot>, IpcError> {
+    let leases = Arc::clone(&state.leases);
+    tauri::async_runtime::spawn_blocking(move || {
+        let leases = leases
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("lease"))?;
+        Ok(leases.active_snapshot())
+    })
+    .await
+    .map_err(IpcError::task_join)?
 }
 
 #[tauri::command]
-fn request_lease_cancel(
+async fn request_lease_cancel(
     state: State<'_, AppState>,
     expected_epoch: u64,
 ) -> Result<bool, IpcError> {
-    let mut leases = state
-        .leases
-        .lock()
-        .map_err(|_| IpcError::lock_poisoned("lease"))?;
-    leases
-        .request_cancel(expected_epoch)
-        .map_err(IpcError::from)
+    let leases = Arc::clone(&state.leases);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut leases = leases
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("lease"))?;
+        leases
+            .request_cancel(expected_epoch)
+            .map_err(IpcError::from)
+    })
+    .await
+    .map_err(IpcError::task_join)?
 }
 
 #[tauri::command]
@@ -634,24 +695,21 @@ async fn get_enrollment_candidate(
     let candidate_slot = Arc::clone(&state.enrollment_candidate);
     tauri::async_runtime::spawn_blocking(move || {
         let existing = registry.list_vaults().map_err(IpcError::from)?;
-        let candidate = candidate_slot
+        let slot = candidate_slot
             .lock()
             .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
-        Ok(candidate.as_ref().map(|c| c.snapshot(&existing)))
+        Ok(slot.candidate.as_ref().map(|c| c.snapshot(&existing)))
     })
     .await
     .map_err(IpcError::task_join)?
 }
 
 #[tauri::command]
-fn clear_enrollment_candidate(state: State<'_, AppState>) -> Result<(), IpcError> {
-    let mut candidate = state
-        .enrollment_candidate
-        .lock()
-        .map_err(|_| IpcError::lock_poisoned("enrollment"))?;
-    // Dropping the taken EnrollmentCandidate zeroes its Zeroizing<String> token buffer.
-    let _ = candidate.take();
-    Ok(())
+async fn clear_enrollment_candidate(state: State<'_, AppState>) -> Result<(), IpcError> {
+    let candidate_slot = Arc::clone(&state.enrollment_candidate);
+    tauri::async_runtime::spawn_blocking(move || clear_enrollment_candidate_inner(&candidate_slot))
+        .await
+        .map_err(IpcError::task_join)?
 }
 
 #[tauri::command]
@@ -692,7 +750,7 @@ async fn fetch_guild_channel_tree(
 }
 
 #[tauri::command]
-fn evaluate_channel_permissions(
+async fn evaluate_channel_permissions(
     state: State<'_, AppState>,
     expected_epoch: u64,
     guild_channels: Vec<GuildChannel>,
@@ -700,14 +758,24 @@ fn evaluate_channel_permissions(
     roles: Vec<GuildRole>,
     member: BotMemberContext,
 ) -> Result<GuildChannelTree, IpcError> {
-    let leases = state
-        .leases
-        .lock()
-        .map_err(|_| IpcError::lock_poisoned("lease"))?;
-    let lease = leases.active_lease().map_err(IpcError::from)?;
-    lease.verify_epoch(expected_epoch).map_err(IpcError::from)?;
-    permissions::build_guild_channel_tree(lease, &guild_channels, &active_threads, &roles, &member)
+    let leases = Arc::clone(&state.leases);
+    tauri::async_runtime::spawn_blocking(move || {
+        let leases = leases
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("lease"))?;
+        let lease = leases.active_lease().map_err(IpcError::from)?;
+        lease.verify_epoch(expected_epoch).map_err(IpcError::from)?;
+        permissions::build_guild_channel_tree(
+            lease,
+            &guild_channels,
+            &active_threads,
+            &roles,
+            &member,
+        )
         .map_err(IpcError::from)
+    })
+    .await
+    .map_err(IpcError::task_join)?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -903,7 +971,7 @@ mod tests {
     fn onboarding_flow_preserves_candidate_on_recoverable_errors_and_commits_on_recheck()
     -> Result<(), String> {
         let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
-        let candidate_slot = Mutex::new(None);
+        let candidate_slot = Mutex::new(EnrollmentCandidateSlot::default());
         let transport = QueueTransport::default();
         // verify_candidate: users/@me, applications/@me (flags=0), users/@me/guilds (0 guilds)
         transport.push(
@@ -949,7 +1017,13 @@ mod tests {
             100,
         );
         assert_eq!(err.err().map(|e| e.code), Some("intent_missing"));
-        assert!(candidate_slot.lock().map_err(|e| e.to_string())?.is_some());
+        assert!(
+            candidate_slot
+                .lock()
+                .map_err(|e| e.to_string())?
+                .candidate
+                .is_some()
+        );
 
         // Re-check intent & refresh guilds without re-pasting token.
         let snap2 = recheck_enrollment_intent_inner(&registry, &candidate_slot, &client)
@@ -968,7 +1042,13 @@ mod tests {
             101,
         );
         assert_eq!(dir_err.err().map(|e| e.code), Some("invalid_directory"));
-        assert!(candidate_slot.lock().map_err(|e| e.to_string())?.is_some());
+        assert!(
+            candidate_slot
+                .lock()
+                .map_err(|e| e.to_string())?
+                .candidate
+                .is_some()
+        );
 
         // Valid confirm commits vault and zeroes/clears staged candidate.
         let vault = confirm_enrollment_guild_inner(
@@ -981,7 +1061,158 @@ mod tests {
         )
         .map_err(|e| e.message)?;
         assert_eq!(vault.guild_id.as_str(), GUILD_A);
-        assert!(candidate_slot.lock().map_err(|e| e.to_string())?.is_none());
+        assert!(
+            candidate_slot
+                .lock()
+                .map_err(|e| e.to_string())?
+                .candidate
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clear_enrollment_candidate_during_inflight_probe_prevents_resurrection()
+    -> Result<(), String> {
+        let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
+        let candidate_slot = Arc::new(Mutex::new(EnrollmentCandidateSlot::default()));
+
+        struct CancelMidProbeTransport {
+            inner: QueueTransport,
+            slot: Arc<Mutex<EnrollmentCandidateSlot>>,
+            calls: Arc<Mutex<usize>>,
+        }
+        impl HttpTransport for CancelMidProbeTransport {
+            fn execute(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                let call_idx = {
+                    let mut c = self
+                        .calls
+                        .lock()
+                        .map_err(|_| TransportError::Connection("poisoned".to_string()))?;
+                    *c += 1;
+                    *c
+                };
+                if call_idx == 2 {
+                    let _ = clear_enrollment_candidate_inner(&self.slot);
+                }
+                self.inner.execute(req)
+            }
+        }
+
+        let inner = QueueTransport::default();
+        inner.push(
+            200,
+            format!(r#"{{"id":"{BOT_USER}","username":"BuddyBot","bot":true}}"#),
+        );
+        inner.push(
+            200,
+            format!(r#"{{"id":"{APP_A}","name":"Buddy","flags":524288}}"#),
+        );
+        inner.push(
+            200,
+            format!(r#"[{{"id":"{GUILD_A}","name":"Buddy Guild"}}]"#),
+        );
+
+        let transport = CancelMidProbeTransport {
+            inner,
+            slot: Arc::clone(&candidate_slot),
+            calls: Arc::new(Mutex::new(0)),
+        };
+        let client = DiscordRestClient::new(
+            transport,
+            FixedClock(Instant::now()),
+            GovernorConfig::default(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let res = verify_enrollment_candidate_inner(
+            &registry,
+            &candidate_slot,
+            &client,
+            Zeroizing::new(TOKEN_A.to_string()),
+        );
+        assert_eq!(res.err().map(|e| e.code), Some("enrollment_cancelled"));
+        assert!(
+            candidate_slot
+                .lock()
+                .map_err(|e| e.to_string())?
+                .candidate
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_vault_token_prechecks_vault_and_lease_before_probing_discord() -> Result<(), String> {
+        let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
+        let leases = Mutex::new(LeaseManager::new());
+        let vault = registry
+            .enroll_vault(discord_core::vault_registry::EnrollVaultRequest {
+                context_id: Some("ctx-1".to_string()),
+                guild_id: Snowflake::parse(GUILD_A).map_err(|e| e.to_string())?,
+                guild_name: "Buddy Guild".to_string(),
+                bot_app_id: Snowflake::parse(APP_A).map_err(|e| e.to_string())?,
+                harvest_base_dir: std::env::temp_dir().join("media"),
+                audit_export_dir: std::env::temp_dir().join("audit"),
+                bot_token: Zeroizing::new(TOKEN_A.to_string()),
+                now_unix_ms: 1,
+            })
+            .map_err(|e| e.to_string())?;
+
+        #[derive(Clone, Default)]
+        struct CountingTransport(Arc<Mutex<usize>>);
+        impl HttpTransport for CountingTransport {
+            fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                if let Ok(mut c) = self.0.lock() {
+                    *c += 1;
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: "{}".to_string(),
+                })
+            }
+        }
+
+        let transport = CountingTransport::default();
+        let client = DiscordRestClient::new(
+            transport.clone(),
+            FixedClock(Instant::now()),
+            GovernorConfig::default(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 1. Nonexistent context_id fails immediately with 0 outbound HTTP probes.
+        let missing = rotate_vault_token_inner(
+            &registry,
+            &leases,
+            &client,
+            "ctx-does-not-exist",
+            Zeroizing::new(TOKEN_B.to_string()),
+            2,
+        );
+        assert_eq!(missing.err().map(|e| e.code), Some("vault_not_found"));
+        assert_eq!(*transport.0.lock().map_err(|e| e.to_string())?, 0);
+
+        // 2. Actively leased context_id fails immediately with 0 outbound HTTP probes.
+        let _ = open_vault_lease_inner(&registry, &leases, &client, &vault.context_id)
+            .map_err(|e| e.message)?;
+        let probes_after_open = *transport.0.lock().map_err(|e| e.to_string())?;
+        assert_eq!(probes_after_open, 1);
+
+        let leased = rotate_vault_token_inner(
+            &registry,
+            &leases,
+            &client,
+            &vault.context_id,
+            Zeroizing::new(TOKEN_B.to_string()),
+            3,
+        );
+        assert_eq!(leased.err().map(|e| e.code), Some("lease_active"));
+        assert_eq!(
+            *transport.0.lock().map_err(|e| e.to_string())?,
+            probes_after_open
+        );
         Ok(())
     }
 

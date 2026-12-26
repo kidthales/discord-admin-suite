@@ -279,11 +279,12 @@ pub enum VaultError {
     },
 
     #[error(
-        "keyring secret updated for context '{context_id}' (guild '{guild_id}'), but vaults.json metadata write failed (previous keyring secret restored): {index_error}"
+        "keyring secret updated for context '{context_id}' (guild '{guild_id}'), but vaults.json metadata write failed (restored_previous={restored_previous}): {index_error}"
     )]
     RotateIndexWriteFailed {
         context_id: String,
         guild_id: String,
+        restored_previous: bool,
         index_error: String,
     },
 
@@ -810,17 +811,17 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         let updated = vault.clone();
 
         if let Err(err) = self.index_store.save(&index) {
-            match previous_secret {
-                Some(prev) => {
-                    let _ = self.keyring.set_secret(&account, prev.as_str());
-                }
-                None => {
-                    let _ = self.keyring.delete_secret(&account);
-                }
-            }
+            let restored_previous = match previous_secret {
+                Some(prev) => self.keyring.set_secret(&account, prev.as_str()).is_ok(),
+                None => match self.keyring.delete_secret(&account) {
+                    Ok(()) | Err(KeyringError::NoEntry) => true,
+                    Err(_) => false,
+                },
+            };
             return Err(VaultError::RotateIndexWriteFailed {
                 context_id: updated.context_id,
                 guild_id: updated.guild_id.to_string(),
+                restored_previous,
                 index_error: err.to_string(),
             });
         }
@@ -897,6 +898,8 @@ mod tests {
         events: Vec<String>,
         probe_error: Option<KeyringError>,
         set_error: Option<KeyringError>,
+        set_calls: usize,
+        fail_set_on_call: Option<usize>,
         delete_error: Option<KeyringError>,
         fail_save_count: usize,
         always_fail_save: bool,
@@ -931,7 +934,11 @@ mod tests {
                 .state
                 .lock()
                 .map_err(|e| KeyringError::Backend(e.to_string()))?;
+            st.set_calls += 1;
             st.events.push(format!("keyring:set:{account}"));
+            if st.fail_set_on_call == Some(st.set_calls) {
+                return Err(KeyringError::Backend("simulated rollback failure".to_string()));
+            }
             if let Some(err) = st.set_error.clone() {
                 return Err(err);
             }
@@ -1479,12 +1486,40 @@ mod tests {
             new_bot_token: Zeroizing::new("NEW_TOKEN.BBBBBB.cccccc999999".to_string()),
             now_unix_ms: 1_700_000_009_000,
         });
-        assert!(matches!(err, Err(VaultError::RotateIndexWriteFailed { .. })));
+        assert!(matches!(
+            err,
+            Err(VaultError::RotateIndexWriteFailed {
+                restored_previous: true,
+                ..
+            })
+        ));
 
         // Both vaults.json bot_app_id and Keyring secret must match the original APP_A / CANARY_TOKEN.
         let (vault, secret) = registry.read_secret_for_vault("ctx-rot")?;
         assert_eq!(vault.bot_app_id.as_str(), APP_A);
         assert_eq!(secret.as_str(), CANARY_TOKEN);
+
+        // Double-fault: index save fails AND compensating keyring restore fails -> restored_previous=false.
+        {
+            let mut st = state.lock().map_err(|e| e.to_string())?;
+            st.fail_save_count = 1;
+            // Next set_secret is the rotation write (set_calls + 1); rollback is set_calls + 2.
+            st.fail_set_on_call = Some(st.set_calls + 2);
+        }
+        let double_fault = registry.rotate_token(RotateTokenRequest {
+            context_id: "ctx-rot".to_string(),
+            expected_guild_id: Snowflake::parse(GUILD_A)?,
+            bot_app_id: Snowflake::parse(APP_B)?,
+            new_bot_token: Zeroizing::new("NEW_TOKEN_2.BBBBBB.cccccc999999".to_string()),
+            now_unix_ms: 1_700_000_010_000,
+        });
+        assert!(matches!(
+            double_fault,
+            Err(VaultError::RotateIndexWriteFailed {
+                restored_previous: false,
+                ..
+            })
+        ));
         Ok(())
     }
 

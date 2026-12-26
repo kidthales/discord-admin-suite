@@ -138,7 +138,7 @@ pub fn validate_bot_token_shape(raw: &str) -> Result<(), TokenShapeError> {
 /// Guild summary returned by `GET /users/@me/guilds`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateGuild {
-    #[serde(rename = "id", alias = "guild_id")]
+    #[serde(alias = "id")]
     pub guild_id: Snowflake,
     pub name: String,
     #[serde(default)]
@@ -816,6 +816,9 @@ mod tests {
         let guilds = refresh_candidate_guilds(&mut candidate, &client).map_err(|e| e.to_string())?;
         assert_eq!(guilds.len(), 1);
         assert_eq!(guilds[0].guild_id.as_str(), GUILD_A);
+        let serialized_guild = serde_json::to_string(&guilds[0]).map_err(|e| e.to_string())?;
+        assert!(serialized_guild.contains(&format!(r#""guild_id":"{GUILD_A}""#)));
+        assert!(!serialized_guild.contains(r#""id":"#));
         Ok(())
     }
 
