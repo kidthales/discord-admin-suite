@@ -7,6 +7,7 @@
 use serde::Serialize;
 
 pub mod client;
+pub mod filter;
 pub mod lease;
 pub mod onboarding;
 pub mod permissions;
