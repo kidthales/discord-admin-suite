@@ -22,6 +22,13 @@ import {
   type LeaseSnapshot,
   type ServerVault,
 } from "./ipc";
+import {
+  createDefaultWorkbenchFilters,
+  filterPreviewMessages,
+  isMessageSpared,
+  type MessagePreviewItem,
+  type WorkbenchFilters,
+} from "./workbench";
 
 export type { AppInfo } from "./ipc";
 
@@ -94,6 +101,11 @@ class StudioState {
   previewMessageIds = $state<string[]>([]);
   selectedMessageIds = $state<string[]>([]);
   activeFilters = $state<Record<string, unknown>>({});
+  previewMessages = $state<MessagePreviewItem[]>([]);
+  sparedMessageIds = $state<string[]>([]);
+  workbenchFilters = $state<WorkbenchFilters>(createDefaultWorkbenchFilters());
+  protectPinnedUnlocked = $state(false);
+  advancedDrawerOpen = $state(false);
   workspaceClosing = $state(false);
   workspaceError = $state<IpcError | null>(null);
   staleEventCount = $state(0);
@@ -216,6 +228,11 @@ class StudioState {
     this.previewMessageIds = [];
     this.selectedMessageIds = [];
     this.activeFilters = {};
+    this.previewMessages = [];
+    this.sparedMessageIds = [];
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.protectPinnedUnlocked = false;
+    this.advancedDrawerOpen = false;
     this.workspaceClosing = false;
     this.workspaceError = null;
     this.staleEventCount = 0;
@@ -270,14 +287,121 @@ class StudioState {
     }
   }
 
+  private syncWorkbenchSelection(): void {
+    const filtered = filterPreviewMessages(
+      this.previewMessages,
+      this.workbenchFilters,
+      this.sparedMessageIds
+    );
+    const sparedSet = new Set(this.sparedMessageIds);
+    this.previewMessageIds = filtered.map((m) => m.id);
+    this.selectedMessageIds = filtered
+      .filter((m) => !isMessageSpared(m, sparedSet, this.workbenchFilters.protect_pinned))
+      .map((m) => m.id);
+    this.activeFilters = { ...this.workbenchFilters };
+  }
+
+  setPreviewMessages(messages: MessagePreviewItem[]): void {
+    this.previewMessages = [...messages];
+    this.sparedMessageIds = [];
+    this.syncWorkbenchSelection();
+  }
+
+  updateWorkbenchFilters(patch: Partial<WorkbenchFilters>): void {
+    const next: WorkbenchFilters = {
+      ...this.workbenchFilters,
+      ...patch,
+    };
+    // Enforce Protect Pinned safety lock: cannot be turned off while locked.
+    if (!this.protectPinnedUnlocked) {
+      next.protect_pinned = true;
+    }
+    this.workbenchFilters = next;
+    this.syncWorkbenchSelection();
+  }
+
+  setProtectPinnedUnlocked(unlocked: boolean): void {
+    this.protectPinnedUnlocked = unlocked;
+    if (!unlocked && !this.workbenchFilters.protect_pinned) {
+      this.workbenchFilters = {
+        ...this.workbenchFilters,
+        protect_pinned: true,
+      };
+    }
+    this.syncWorkbenchSelection();
+  }
+
+  setAdvancedDrawerOpen(open: boolean): void {
+    this.advancedDrawerOpen = open;
+  }
+
+  resetWorkbenchFilters(): void {
+    this.protectPinnedUnlocked = false;
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.syncWorkbenchSelection();
+  }
+
+  toggleSpareMessage(messageId: string): void {
+    const target = this.previewMessages.find((m) => m.id === messageId);
+    if (!target) return;
+    if (this.workbenchFilters.protect_pinned && target.pinned) return;
+
+    if (this.sparedMessageIds.includes(messageId)) {
+      this.sparedMessageIds = this.sparedMessageIds.filter((id) => id !== messageId);
+    } else {
+      this.sparedMessageIds = [...this.sparedMessageIds, messageId];
+    }
+    this.syncWorkbenchSelection();
+  }
+
+  spareAllShown(): void {
+    const shown = filterPreviewMessages(
+      this.previewMessages,
+      this.workbenchFilters,
+      this.sparedMessageIds
+    );
+    const merged = new Set(this.sparedMessageIds);
+    for (const msg of shown) {
+      merged.add(msg.id);
+    }
+    this.sparedMessageIds = Array.from(merged);
+    this.syncWorkbenchSelection();
+  }
+
+  includeAllShown(): void {
+    const shownIds = new Set(
+      filterPreviewMessages(
+        this.previewMessages,
+        this.workbenchFilters,
+        this.sparedMessageIds
+      ).map((m) => m.id)
+    );
+    this.sparedMessageIds = this.sparedMessageIds.filter((id) => !shownIds.has(id));
+    this.syncWorkbenchSelection();
+  }
+
   selectChannel(channelId: string): void {
     this.selectedChannelId = channelId;
     this.selectedThreadId = null;
+    this.protectPinnedUnlocked = false;
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.previewMessages = [];
+    this.sparedMessageIds = [];
+    this.previewMessageIds = [];
+    this.selectedMessageIds = [];
+    this.activeFilters = {};
   }
 
   selectThread(parentChannelId: string | null, threadId: string): void {
     this.selectedChannelId = parentChannelId;
     this.selectedThreadId = threadId;
+    this.protectPinnedUnlocked = false;
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.previewMessages = [];
+    this.sparedMessageIds = [];
+    this.previewMessageIds = [];
+    this.selectedMessageIds = [];
+    this.activeFilters = {};
   }
 
   /**

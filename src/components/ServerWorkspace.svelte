@@ -7,6 +7,7 @@
     LeaseScopedEventPayload,
   } from "../lib/ipc";
   import { state as studio } from "../lib/state.svelte";
+  import SearchPreviewWorkbench from "./SearchPreviewWorkbench.svelte";
 
   const LEASE_EVENT_NAME = "lease-scoped-event";
 
@@ -377,33 +378,21 @@
 
     <div class="workspace-main" data-testid="workspace-main">
       {#if selectedEntry}
-        <div class="workspace-selection-card">
-          <h3>
-            {selectedEntry.kind === "thread" ? "Thread" : "Channel"}:
-            {selectedEntry.name}
-          </h3>
-          <p class="mono muted">
-            ID: {selectedEntry.id}
-            {#if selectedEntry.parentName}
-              · {selectedEntry.parentName}
-            {/if}
-          </p>
-          {#if missingPermissionBadges(selectedEntry.permissions).length > 0}
-            <p class="vault-recovery-note">
-              Pre-flight permission warning: missing
-              {missingPermissionBadges(selectedEntry.permissions).join(", ")}.
-            </p>
-          {:else}
-            <p class="muted">
-              All required scan and purge permissions are granted for this target.
-            </p>
-          {/if}
-        </div>
+        <SearchPreviewWorkbench
+          target={{
+            kind: selectedEntry.kind,
+            name: selectedEntry.name,
+            id: selectedEntry.id,
+            parentName: selectedEntry.parentName,
+            missingPermissions: missingPermissionBadges(selectedEntry.permissions),
+          }}
+        />
       {:else}
         <div class="empty-card">
           <h3>Select a channel or active thread</h3>
           <p>
-            Choose a target from the left sidebar to inspect its pre-flight permissions.
+            Choose a target from the left sidebar to inspect its pre-flight
+            permissions and open the Search &amp; Preview Workbench.
           </p>
         </div>
       {/if}
