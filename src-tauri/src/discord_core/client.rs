@@ -762,6 +762,11 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         })
     }
 
+    /// Returns a reference to the client's monotonic clock and sleep implementation.
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
     /// Returns a non-secret snapshot of bucket, global quota, and circuit-breaker state.
     pub fn snapshot(&self) -> Result<GovernorSnapshot, ClientError> {
         let now = self.clock.now();

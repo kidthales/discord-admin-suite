@@ -4,14 +4,26 @@ use discord_core::client::{
     AuthorizedRequest, ClientError, Clock, DiscordRestClient, GovernorConfig, HttpMethod,
     HttpTransport, MajorParam, ReqwestTransport, SystemClock,
 };
+use discord_core::filter::{CompiledFilter, FilterError, FilterStats, MessageFilter};
+use discord_core::harvester::{
+    self, HarvestOutcome, HarvestProgress, HarvestRequest, HarvesterConfig, HarvesterError,
+    ReqwestCdnTransport,
+};
 use discord_core::lease::{
-    ClosedLeaseReceipt, FirewallViolation, LeaseError, LeaseManager, LeaseSnapshot,
+    ActiveOperationKind, ClosedLeaseReceipt, FirewallViolation, LeaseError, LeaseManager,
+    LeaseSnapshot,
 };
 use discord_core::onboarding::{
     self, EnrollmentCandidate, EnrollmentCandidateSnapshot, OnboardingError, TokenShapeError,
 };
 use discord_core::permissions::{
     self, BotMemberContext, GuildChannel, GuildChannelTree, GuildRole, PermissionFetchError,
+};
+use discord_core::purger::{
+    self, PurgeConfig, PurgeControl, PurgeOutcome, PurgeProgress, PurgeRequest, PurgerError,
+};
+use discord_core::snowflake::{
+    self, DiscordMessage, PageRequest, PagerError, DISCORD_MESSAGES_PAGE_LIMIT,
 };
 use discord_core::vault_registry::{
     FileIndexStore, IndexStore, KeyringError, KeyringStore, OsKeyringStore, RotateTokenRequest,
@@ -21,8 +33,8 @@ use discord_core::AppInfo;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, State};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 /// Structured `snake_case` IPC error returned by Tauri command adapters (zero secret material).
@@ -144,6 +156,108 @@ impl From<OnboardingError> for IpcError {
     }
 }
 
+impl From<PagerError> for IpcError {
+    fn from(err: PagerError) -> Self {
+        match err {
+            PagerError::Firewall(violation) => Self::from(violation),
+            PagerError::Client(client_err) => Self::from(client_err),
+            PagerError::Vault(vault_err) => Self::from(vault_err),
+            PagerError::Cancelled => Self::new("operation_cancelled", err.to_string()),
+            PagerError::InvalidPageSize { .. } => Self::new("invalid_page_size", err.to_string()),
+            PagerError::ChannelIdMismatch { .. } => {
+                Self::new("channel_id_mismatch", err.to_string())
+            }
+            _ => Self::new("pager_error", err.to_string()),
+        }
+    }
+}
+
+impl From<FilterError> for IpcError {
+    fn from(err: FilterError) -> Self {
+        match err {
+            FilterError::InvalidRegex { .. } => Self::new("invalid_regex", err.to_string()),
+            FilterError::InvalidDateRange { .. } => {
+                Self::new("invalid_date_range", err.to_string())
+            }
+            FilterError::InvalidSizeRange { .. } => {
+                Self::new("invalid_size_range", err.to_string())
+            }
+            FilterError::Vault(vault_err) => Self::from(vault_err),
+            FilterError::Snowflake(_) => Self::new("invalid_snowflake", err.to_string()),
+        }
+    }
+}
+
+impl From<HarvesterError> for IpcError {
+    fn from(err: HarvesterError) -> Self {
+        match err {
+            HarvesterError::Firewall(violation) => Self::from(violation),
+            HarvesterError::Vault(vault_err) => Self::from(vault_err),
+            HarvesterError::PathEscape { .. } => Self::new("path_escape", err.to_string()),
+            HarvesterError::InvalidUrl { .. } => Self::new("invalid_url", err.to_string()),
+            HarvesterError::AttachmentTooLarge { .. } => {
+                Self::new("attachment_too_large", err.to_string())
+            }
+            HarvesterError::TotalBudgetExceeded { .. } => {
+                Self::new("total_budget_exceeded", err.to_string())
+            }
+            HarvesterError::SizeMismatch { .. } => Self::new("size_mismatch", err.to_string()),
+            _ => Self::new("harvester_error", err.to_string()),
+        }
+    }
+}
+
+impl From<PurgerError> for IpcError {
+    fn from(err: PurgerError) -> Self {
+        match err {
+            PurgerError::Firewall(violation) => Self::from(violation),
+            PurgerError::Client(client_err) => Self::from(client_err),
+            PurgerError::Harvester(harv_err) => Self::from(harv_err),
+            PurgerError::ConfirmationMismatch { .. } => {
+                Self::new("confirmation_mismatch", err.to_string())
+            }
+            PurgerError::ChannelIdMismatch { .. } => {
+                Self::new("channel_id_mismatch", err.to_string())
+            }
+            PurgerError::InvalidBatchSize { .. } => {
+                Self::new("invalid_batch_size", err.to_string())
+            }
+            PurgerError::Phase1BarrierAborted { .. } => {
+                Self::new("phase1_barrier_aborted", err.to_string())
+            }
+            PurgerError::Snowflake(_) => Self::new("invalid_snowflake", err.to_string()),
+        }
+    }
+}
+
+/// IPC response for lease-scoped channel scanning and predicate filtering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanChannelResult {
+    pub lease_epoch: u64,
+    pub guild_id: Snowflake,
+    pub channel_id: Snowflake,
+    pub channel_name: Option<String>,
+    pub matched_messages: Vec<DiscordMessage>,
+    pub filter_stats: FilterStats,
+    pub pages_fetched: usize,
+    pub exhausted: bool,
+    pub next_before: Option<Snowflake>,
+}
+
+/// Active cooperative control handle registered while a purge is running.
+struct ActivePurgeSlot {
+    expected_epoch: u64,
+    control: Arc<PurgeControl>,
+}
+
+/// Tauri event name emitted for lease-fenced media harvest progress updates.
+pub const EVENT_HARVEST_PROGRESS: &str = "harvest_progress";
+
+/// Tauri event name emitted for lease-fenced two-phase purge progress updates.
+pub const EVENT_PURGE_PROGRESS: &str = "purge_progress";
+
+const DEFAULT_CDN_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 struct EnrollmentCandidateSlot {
     generation: u64,
@@ -158,6 +272,8 @@ pub struct AppState {
     leases: Arc<Mutex<LeaseManager>>,
     enrollment_candidate: Arc<Mutex<EnrollmentCandidateSlot>>,
     discord_client: Arc<DiscordRestClient<ReqwestTransport>>,
+    cdn_transport: Arc<ReqwestCdnTransport>,
+    active_purge: Arc<Mutex<Option<ActivePurgeSlot>>>,
 }
 
 impl AppState {
@@ -166,11 +282,15 @@ impl AppState {
         let discord_client =
             DiscordRestClient::new(transport, SystemClock, GovernorConfig::default())
                 .map_err(|err| err.to_string())?;
+        let cdn_transport =
+            ReqwestCdnTransport::new(DEFAULT_CDN_TIMEOUT).map_err(|err| err.to_string())?;
         Ok(Self {
             registry: Arc::new(VaultRegistry::new(config_dir, OsKeyringStore::default())),
             leases: Arc::new(Mutex::new(LeaseManager::new())),
             enrollment_candidate: Arc::new(Mutex::new(EnrollmentCandidateSlot::default())),
             discord_client: Arc::new(discord_client),
+            cdn_transport: Arc::new(cdn_transport),
+            active_purge: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -604,13 +724,22 @@ async fn request_lease_cancel(
     expected_epoch: u64,
 ) -> Result<bool, IpcError> {
     let leases = Arc::clone(&state.leases);
+    let active_purge = Arc::clone(&state.active_purge);
     tauri::async_runtime::spawn_blocking(move || {
         let mut leases = leases
             .lock()
             .map_err(|_| IpcError::lock_poisoned("lease"))?;
-        leases
+        let cancelled = leases
             .request_cancel(expected_epoch)
-            .map_err(IpcError::from)
+            .map_err(IpcError::from)?;
+        if let Ok(slot) = active_purge.lock() {
+            if let Some(active) = slot.as_ref() {
+                if active.expected_epoch == expected_epoch {
+                    active.control.cancel();
+                }
+            }
+        }
+        Ok(cancelled)
     })
     .await
     .map_err(IpcError::task_join)?
@@ -823,6 +952,289 @@ async fn evaluate_channel_permissions(
     .map_err(IpcError::task_join)?
 }
 
+#[tauri::command]
+async fn scan_channel_messages(
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+    channel_id: String,
+    before: Option<String>,
+    max_pages: Option<usize>,
+    filter: MessageFilter,
+) -> Result<ScanChannelResult, IpcError> {
+    let leases = Arc::clone(&state.leases);
+    let client = Arc::clone(&state.discord_client);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed_channel_id = Snowflake::parse(channel_id).map_err(IpcError::from)?;
+        let before_cursor = before
+            .map(Snowflake::parse)
+            .transpose()
+            .map_err(IpcError::from)?;
+        let compiled = CompiledFilter::compile(&filter, current_unix_ms()).map_err(IpcError::from)?;
+
+        let op_token = {
+            let mut guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            let guild_id = guard.active_lease().map_err(IpcError::from)?.guild_id().clone();
+            guard
+                .begin_operation(ActiveOperationKind::ScanningPreview, &guild_id, expected_epoch)
+                .map_err(IpcError::from)?
+        };
+
+        let result = (|| -> Result<ScanChannelResult, IpcError> {
+            let guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            let lease = guard.active_lease().map_err(IpcError::from)?;
+            let mut req = PageRequest::new(&parsed_channel_id, expected_epoch);
+            req.limit = DISCORD_MESSAGES_PAGE_LIMIT;
+            req.before = before_cursor;
+            req.max_pages = max_pages;
+            let paged = snowflake::paginate_channel_messages(&client, lease, &req, || false)
+                .map_err(IpcError::from)?;
+            let outcome = compiled.apply(&paged.messages).map_err(IpcError::from)?;
+            Ok(ScanChannelResult {
+                lease_epoch: lease.lease_epoch(),
+                guild_id: paged.guild_id,
+                channel_id: paged.channel_id,
+                channel_name: paged.channel_name,
+                matched_messages: outcome.matched_messages.into_iter().cloned().collect(),
+                filter_stats: outcome.stats,
+                pages_fetched: paged.pages_fetched,
+                exhausted: paged.exhausted,
+                next_before: paged.next_before,
+            })
+        })();
+
+        if let Ok(mut guard) = leases.lock() {
+            let _ = guard.finish_operation(&op_token);
+        }
+        result
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[tauri::command]
+async fn harvest_channel_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+    channel_id: String,
+    channel_name: Option<String>,
+    messages: Vec<DiscordMessage>,
+) -> Result<HarvestOutcome, IpcError> {
+    let registry = Arc::clone(&state.registry);
+    let leases = Arc::clone(&state.leases);
+    let cdn = Arc::clone(&state.cdn_transport);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed_channel_id = Snowflake::parse(channel_id).map_err(IpcError::from)?;
+        let (op_token, context_id) = {
+            let mut guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            let (cid, guild_id) = {
+                let lease = guard.active_lease().map_err(IpcError::from)?;
+                (lease.context_id().to_string(), lease.guild_id().clone())
+            };
+            let token = guard
+                .begin_operation(ActiveOperationKind::HarvestingMedia, &guild_id, expected_epoch)
+                .map_err(IpcError::from)?;
+            (token, cid)
+        };
+
+        let result = (|| -> Result<HarvestOutcome, IpcError> {
+            let vault = registry.get_vault(&context_id).map_err(IpcError::from)?;
+            let guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            let lease = guard.active_lease().map_err(IpcError::from)?;
+            let req = HarvestRequest {
+                vault: &vault,
+                channel_id: &parsed_channel_id,
+                channel_name: channel_name.as_deref(),
+                messages: &messages,
+                expected_epoch,
+                now_unix_ms: current_unix_ms(),
+            };
+            harvester::harvest_attachments(
+                cdn.as_ref(),
+                lease,
+                &req,
+                &HarvesterConfig::default(),
+                |progress: &HarvestProgress| {
+                    let _ = app.emit(EVENT_HARVEST_PROGRESS, progress);
+                },
+                || false,
+            )
+            .map_err(IpcError::from)
+        })();
+
+        if let Ok(mut guard) = leases.lock() {
+            let _ = guard.finish_operation(&op_token);
+        }
+        result
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[tauri::command]
+async fn get_purge_confirmation_token(
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+    channel_name: String,
+) -> Result<String, IpcError> {
+    let leases = Arc::clone(&state.leases);
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = leases
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("lease"))?;
+        let lease = guard.active_lease().map_err(IpcError::from)?;
+        lease.verify_epoch(expected_epoch).map_err(IpcError::from)?;
+        Ok(purger::expected_confirmation_token(
+            lease.guild_id(),
+            &channel_name,
+        ))
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn execute_channel_purge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+    channel_id: String,
+    channel_name: String,
+    confirmation_token: String,
+    messages: Vec<DiscordMessage>,
+    backup_before_purge: bool,
+    dry_run: bool,
+    audit_log_reason: Option<String>,
+) -> Result<PurgeOutcome, IpcError> {
+    let registry = Arc::clone(&state.registry);
+    let leases = Arc::clone(&state.leases);
+    let client = Arc::clone(&state.discord_client);
+    let cdn = Arc::clone(&state.cdn_transport);
+    let active_purge = Arc::clone(&state.active_purge);
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed_channel_id = Snowflake::parse(channel_id).map_err(IpcError::from)?;
+        let (op_token, context_id) = {
+            let mut guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            let (cid, guild_id) = {
+                let lease = guard.active_lease().map_err(IpcError::from)?;
+                (lease.context_id().to_string(), lease.guild_id().clone())
+            };
+            let token = guard
+                .begin_operation(ActiveOperationKind::PurgingMessages, &guild_id, expected_epoch)
+                .map_err(IpcError::from)?;
+            (token, cid)
+        };
+
+        let control = Arc::new(PurgeControl::new());
+        if let Ok(mut slot) = active_purge.lock() {
+            *slot = Some(ActivePurgeSlot {
+                expected_epoch,
+                control: Arc::clone(&control),
+            });
+        }
+
+        let result = (|| -> Result<PurgeOutcome, IpcError> {
+            let vault = registry.get_vault(&context_id).map_err(IpcError::from)?;
+            let guard = leases
+                .lock()
+                .map_err(|_| IpcError::lock_poisoned("lease"))?;
+            let lease = guard.active_lease().map_err(IpcError::from)?;
+            let req = PurgeRequest {
+                vault: &vault,
+                channel_id: &parsed_channel_id,
+                channel_name: &channel_name,
+                confirmation_token: &confirmation_token,
+                messages: &messages,
+                expected_epoch,
+                now_unix_ms: current_unix_ms(),
+            };
+            let config = PurgeConfig {
+                backup_before_purge,
+                dry_run,
+                audit_log_reason,
+                ..PurgeConfig::default()
+            };
+            purger::execute_two_phase_purge(
+                &client,
+                cdn.as_ref(),
+                lease,
+                &req,
+                &config,
+                &control,
+                |progress: &PurgeProgress| {
+                    let _ = app.emit(EVENT_PURGE_PROGRESS, progress);
+                },
+            )
+            .map_err(IpcError::from)
+        })();
+
+        if let Ok(mut slot) = active_purge.lock() {
+            *slot = None;
+        }
+        if let Ok(mut guard) = leases.lock() {
+            let _ = guard.finish_operation(&op_token);
+        }
+        result
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[tauri::command]
+async fn pause_active_purge(
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+) -> Result<bool, IpcError> {
+    let active_purge = Arc::clone(&state.active_purge);
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = active_purge
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("active_purge"))?;
+        if let Some(active) = slot.as_ref() {
+            if active.expected_epoch == expected_epoch {
+                active.control.pause();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[tauri::command]
+async fn resume_active_purge(
+    state: State<'_, AppState>,
+    expected_epoch: u64,
+) -> Result<bool, IpcError> {
+    let active_purge = Arc::clone(&state.active_purge);
+    tauri::async_runtime::spawn_blocking(move || {
+        let slot = active_purge
+            .lock()
+            .map_err(|_| IpcError::lock_poisoned("active_purge"))?;
+        if let Some(active) = slot.as_ref() {
+            if active.expected_epoch == expected_epoch {
+                active.control.resume();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let result = tauri::Builder::default()
@@ -863,6 +1275,12 @@ pub fn run() {
             confirm_enrollment_guild,
             fetch_guild_channel_tree,
             evaluate_channel_permissions,
+            scan_channel_messages,
+            harvest_channel_media,
+            get_purge_confirmation_token,
+            execute_channel_purge,
+            pause_active_purge,
+            resume_active_purge,
         ])
         .run(tauri::generate_context!());
 

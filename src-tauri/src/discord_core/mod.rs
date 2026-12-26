@@ -12,6 +12,7 @@ pub mod harvester;
 pub mod lease;
 pub mod onboarding;
 pub mod permissions;
+pub mod purger;
 pub mod snowflake;
 pub mod vault_registry;
 
