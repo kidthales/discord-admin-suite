@@ -1,6 +1,7 @@
-# Rust / Cargo
+# Rust / Cargo / Tauri generated
 debug
 target
+src-tauri/gen/schemas/
 **/*.rs.bk
 *.pdb
 **/mutants.out*/
