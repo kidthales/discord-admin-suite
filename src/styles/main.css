@@ -1,0 +1,38 @@
+@import "@kidthales/picotol/tokens";
+@import "@kidthales/picotol/palettes";
+
+:root {
+  color-scheme: light dark;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  font-family: var(--pt-font-sans);
+  line-height: var(--pt-line-height);
+  background-color: var(--pt-bg);
+  color: var(--pt-color);
+}
+
+.app-shell {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 2rem 1.5rem;
+}
+
+.shell-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  border-bottom: var(--pt-border);
+  padding-bottom: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+
+.shell-version {
+  font-size: 0.875rem;
+  color: var(--pt-muted-color);
+}
