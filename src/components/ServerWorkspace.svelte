@@ -7,6 +7,7 @@
     LeaseScopedEventPayload,
   } from "../lib/ipc";
   import { state as studio } from "../lib/state.svelte";
+  import AuditLogTab from "./AuditLogTab.svelte";
   import SearchPreviewWorkbench from "./SearchPreviewWorkbench.svelte";
 
   const LEASE_EVENT_NAME = "lease-scoped-event";
@@ -208,6 +209,36 @@
     </div>
   {/if}
 
+  <div class="workspace-tabs" role="tablist" aria-label="Workspace sections">
+    <button
+      type="button"
+      role="tab"
+      class={studio.workspaceTab === "channels"
+        ? "workspace-tab is-active"
+        : "workspace-tab"}
+      aria-selected={studio.workspaceTab === "channels"}
+      onclick={() => studio.setWorkspaceTab("channels")}
+      data-testid="tab-channels"
+    >
+      Channels &amp; Workbench
+    </button>
+    <button
+      type="button"
+      role="tab"
+      class={studio.workspaceTab === "audit_log"
+        ? "workspace-tab is-active"
+        : "workspace-tab"}
+      aria-selected={studio.workspaceTab === "audit_log"}
+      onclick={() => studio.setWorkspaceTab("audit_log")}
+      data-testid="tab-audit-log"
+    >
+      Audit Log
+    </button>
+  </div>
+
+  {#if studio.workspaceTab === "audit_log"}
+    <AuditLogTab />
+  {:else}
   <div class="workspace-body">
     <aside
       class="channel-sidebar"
@@ -398,4 +429,5 @@
       {/if}
     </div>
   </div>
+  {/if}
 </section>
