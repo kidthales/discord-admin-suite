@@ -1,6 +1,8 @@
 import {
   clearEnrollmentCandidate,
+  closeVaultLease,
   confirmEnrollmentGuild,
+  fetchGuildChannelTree,
   forgetVault,
   listVaults,
   normalizeIpcError,
@@ -14,7 +16,9 @@ import {
   verifyEnrollmentCandidate,
   type AppInfo,
   type EnrollmentCandidateSnapshot,
+  type GuildChannelTree,
   type IpcError,
+  type LeaseScopedEventPayload,
   type LeaseSnapshot,
   type ServerVault,
 } from "./ipc";
@@ -80,11 +84,40 @@ class StudioState {
   maintenanceBusy = $state(false);
   maintenanceError = $state<IpcError | null>(null);
 
+  // Single-Safe Server Workspace state (wiped completely on Close Safe).
+  channelTree = $state<GuildChannelTree | null>(null);
+  channelsLoading = $state(false);
+  channelsError = $state<IpcError | null>(null);
+  selectedChannelId = $state<string | null>(null);
+  selectedThreadId = $state<string | null>(null);
+  botUsername = $state<string | null>(null);
+  previewMessageIds = $state<string[]>([]);
+  selectedMessageIds = $state<string[]>([]);
+  activeFilters = $state<Record<string, unknown>>({});
+  workspaceClosing = $state(false);
+  workspaceError = $state<IpcError | null>(null);
+  staleEventCount = $state(0);
+
   statusLabel = $derived(
     this.activeView === "hallway" ? "Vault Hallway" : "Workbench"
   );
 
   hasUnavailableKeyring = $derived(this.keyringStatus === "unavailable");
+
+  activeVault = $derived(
+    this.activeLease
+      ? this.vaults.find((v) => v.context_id === this.activeLease?.context_id) ??
+          null
+      : null
+  );
+
+  isJobActive = $derived(
+    this.activeLease !== null && this.activeLease.active_operation !== null
+  );
+
+  canCloseSafe = $derived(
+    this.activeLease !== null && !this.isJobActive && !this.workspaceClosing
+  );
 
   setAppInfo(info: AppInfo): void {
     this.appName = info.name;
@@ -140,11 +173,14 @@ class StudioState {
     this.hallwayNotice = null;
     try {
       const lease = await openVaultLease(contextId);
+      this.clearWorkspaceState();
       this.activeLease = lease;
+      this.botUsername = lease.bot_username ?? null;
       const nextLost = { ...this.accessLostIds };
       delete nextLost[contextId];
       this.accessLostIds = nextLost;
       this.activeView = "workbench";
+      void this.loadChannelTree();
       return true;
     } catch (err) {
       const ipcErr = normalizeIpcError(err);
@@ -165,6 +201,161 @@ class StudioState {
       return false;
     } finally {
       this.hallwayBusy = false;
+    }
+  }
+
+  // ---- Single-Safe Server Workspace ----
+
+  clearWorkspaceState(): void {
+    this.channelTree = null;
+    this.channelsLoading = false;
+    this.channelsError = null;
+    this.selectedChannelId = null;
+    this.selectedThreadId = null;
+    this.botUsername = null;
+    this.previewMessageIds = [];
+    this.selectedMessageIds = [];
+    this.activeFilters = {};
+    this.workspaceClosing = false;
+    this.workspaceError = null;
+    this.staleEventCount = 0;
+  }
+
+  async loadChannelTree(): Promise<boolean> {
+    const lease = this.activeLease;
+    if (!lease) return false;
+    const expectedEpoch = lease.lease_epoch;
+    const expectedGuildId = lease.guild_id;
+
+    this.channelsLoading = true;
+    this.channelsError = null;
+    try {
+      const tree = await fetchGuildChannelTree(expectedEpoch);
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId ||
+        tree.lease_epoch !== expectedEpoch ||
+        tree.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      this.channelTree = tree;
+      if (tree.bot_username) {
+        this.botUsername = tree.bot_username;
+      }
+      return true;
+    } catch (err) {
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.channelsError = ipcErr;
+      return false;
+    } finally {
+      if (
+        this.activeLease &&
+        this.activeLease.lease_epoch === expectedEpoch &&
+        this.activeLease.guild_id === expectedGuildId
+      ) {
+        this.channelsLoading = false;
+      }
+    }
+  }
+
+  selectChannel(channelId: string): void {
+    this.selectedChannelId = channelId;
+    this.selectedThreadId = null;
+  }
+
+  selectThread(parentChannelId: string | null, threadId: string): void {
+    this.selectedChannelId = parentChannelId;
+    this.selectedThreadId = threadId;
+  }
+
+  /**
+   * `lease_epoch`-fenced IPC event handler. Rejects any event missing an active lease
+   * or carrying a mismatched `lease_epoch`, `guild_id`, or `context_id`.
+   */
+  handleLeaseEvent(event: LeaseScopedEventPayload): boolean {
+    const lease = this.activeLease;
+    if (!lease) {
+      this.staleEventCount += 1;
+      return false;
+    }
+    if (
+      event.lease_epoch !== lease.lease_epoch ||
+      event.guild_id !== lease.guild_id ||
+      (event.context_id !== undefined && event.context_id !== lease.context_id)
+    ) {
+      this.staleEventCount += 1;
+      return false;
+    }
+
+    if (event.kind === "lease_status") {
+      this.activeLease = {
+        ...lease,
+        active_operation: event.active_operation,
+        cancel_requested: event.cancel_requested,
+      };
+      return true;
+    }
+
+    if (event.kind === "channel_tree") {
+      if (
+        event.tree.lease_epoch !== lease.lease_epoch ||
+        event.tree.guild_id !== lease.guild_id
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      this.channelTree = event.tree;
+      if (event.tree.bot_username) {
+        this.botUsername = event.tree.bot_username;
+      }
+      return true;
+    }
+
+    if (event.kind === "bot_identity") {
+      this.botUsername = event.bot_username;
+      return true;
+    }
+
+    return false;
+  }
+
+  async closeSafe(): Promise<boolean> {
+    const lease = this.activeLease;
+    if (!lease || this.workspaceClosing) return false;
+    if (lease.active_operation !== null) {
+      this.workspaceError = {
+        code: "close_blocked",
+        message: `Cannot close safe while "${lease.active_operation}" is active.`,
+      };
+      return false;
+    }
+
+    this.workspaceClosing = true;
+    this.workspaceError = null;
+    try {
+      await closeVaultLease(lease.lease_epoch);
+      this.activeLease = null;
+      this.clearWorkspaceState();
+      this.activeView = "hallway";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.workspaceError = ipcErr;
+      return false;
+    } finally {
+      this.workspaceClosing = false;
     }
   }
 
@@ -384,6 +575,7 @@ class StudioState {
     this.maintenance = { kind: "none" };
     this.maintenanceBusy = false;
     this.maintenanceError = null;
+    this.clearWorkspaceState();
   }
 
   async submitRotateToken(contextId: string, newToken: string): Promise<boolean> {
@@ -485,6 +677,7 @@ class StudioState {
     this.maintenance = { kind: "none" };
     this.maintenanceBusy = false;
     this.maintenanceError = null;
+    this.clearWorkspaceState();
   }
 }
 

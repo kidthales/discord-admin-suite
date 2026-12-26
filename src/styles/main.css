@@ -488,3 +488,233 @@ body {
 .guild-choice.is-disabled {
   opacity: 0.6;
 }
+
+/* Single-Safe Server Workspace */
+
+.workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.workspace-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+  padding: 0.9rem 1rem;
+  border: var(--pt-border);
+  border-top: 4px solid var(--vault-accent, var(--pt-p4));
+  border-radius: var(--pt-border-radius);
+  background: var(--pt-card-bg);
+  box-shadow: var(--pt-box-shadow);
+}
+
+.workspace-identity {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  min-width: 0;
+}
+
+.workspace-avatar-img {
+  object-fit: cover;
+}
+
+.workspace-identity-text {
+  min-width: 0;
+}
+
+.workspace-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.workspace-guild-name {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.workspace-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  margin-top: 0.2rem;
+}
+
+.workspace-bot-handle {
+  color: var(--pt-color);
+  font-weight: 500;
+}
+
+.workspace-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.workspace-body {
+  display: grid;
+  grid-template-columns: minmax(16rem, 22rem) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 48rem) {
+  .workspace-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.channel-sidebar {
+  border: var(--pt-border);
+  border-radius: var(--pt-border-radius);
+  background: var(--pt-card-bg);
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.sidebar-heading-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  border-bottom: var(--pt-border);
+  padding-bottom: 0.5rem;
+}
+
+.sidebar-heading {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.sidebar-empty {
+  margin: 0.25rem 0;
+  font-size: 0.9rem;
+}
+
+.category-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.category-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.category-title {
+  margin: 0;
+  padding: 0 0.25rem;
+  font-size: var(--pt-font-size-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--pt-muted-color);
+}
+
+.channel-list,
+.thread-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.thread-list {
+  padding-left: 1rem;
+  margin-top: 0.15rem;
+  border-left: 2px solid var(--pt-border-color, color-mix(in srgb, var(--pt-color) 18%, transparent));
+}
+
+.channel-btn {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: var(--pt-border-radius);
+  background: transparent;
+  color: var(--pt-color);
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.channel-btn:hover {
+  background: var(--pt-surface-subtle);
+}
+
+.channel-btn.is-selected {
+  background: var(--pt-surface-subtle);
+  border-color: var(--vault-accent, var(--pt-p4));
+  font-weight: 600;
+}
+
+.channel-prefix {
+  color: var(--pt-muted-color);
+  flex-shrink: 0;
+}
+
+.channel-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perm-lock-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+.perm-badge {
+  font-family: var(--pt-font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.1rem 0.35rem;
+  border-radius: var(--pt-border-radius);
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.perm-badge-scan {
+  color: var(--pt-invalid);
+}
+
+.perm-badge-purge {
+  color: var(--pt-warning);
+}
+
+.workspace-main {
+  min-width: 0;
+}
+
+.workspace-selection-card {
+  border: var(--pt-border);
+  border-radius: var(--pt-border-radius);
+  background: var(--pt-card-bg);
+  padding: var(--pt-card-padding);
+  display: grid;
+  gap: 0.5rem;
+}
+
+.workspace-selection-card h3,
+.workspace-selection-card p {
+  margin: 0;
+}

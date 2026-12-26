@@ -12,6 +12,11 @@ export interface IpcError {
 
 export type CredentialStatus = "present" | "credential_missing";
 
+export type ActiveOperationKind =
+  | "scanning_preview"
+  | "harvesting_media"
+  | "purging_messages";
+
 export interface ServerVault {
   context_id: string;
   guild_id: string;
@@ -23,23 +28,110 @@ export interface ServerVault {
   credential_status: CredentialStatus;
   enrolled_at_unix_ms: number;
   token_rotated_at_unix_ms: number;
+  guild_icon?: string | null;
 }
 
 export interface LeaseSnapshot {
   context_id: string;
   guild_id: string;
-  guild_name: string;
   bot_app_id: string;
   lease_epoch: number;
-  operation_active: boolean;
+  active_operation: ActiveOperationKind | null;
   cancel_requested: boolean;
+  bot_username?: string | null;
 }
 
 export interface ClosedLeaseReceipt {
   context_id: string;
   guild_id: string;
-  closed_epoch: number;
+  previous_epoch: number;
+  next_epoch: number;
 }
+
+export type OverwriteKind = "role" | "member";
+
+export interface PermissionOverwrite {
+  id: string;
+  kind: OverwriteKind;
+  allow: string;
+  deny: string;
+}
+
+export interface GuildChannel {
+  id: string;
+  guild_id: string;
+  name: string;
+  channel_type: number;
+  parent_id: string | null;
+  position: number;
+  permission_overwrites: PermissionOverwrite[];
+}
+
+export interface ChannelPermissionReport {
+  channel_id: string;
+  guild_id: string;
+  effective_bits: string;
+  is_administrator: boolean;
+  can_view_channel: boolean;
+  can_read_history: boolean;
+  can_manage_messages: boolean;
+  can_manage_threads: boolean;
+  inherited_from_parent_id: string | null;
+  missing_for_scan: string[];
+  missing_for_purge: string[];
+}
+
+export interface ThreadWithPermissions {
+  thread: GuildChannel;
+  permissions: ChannelPermissionReport;
+}
+
+export interface ChannelWithPermissions {
+  channel: GuildChannel;
+  permissions: ChannelPermissionReport;
+  threads: ThreadWithPermissions[];
+}
+
+export interface CategoryGroup {
+  category_id: string | null;
+  category_name: string;
+  position: number;
+  channels: ChannelWithPermissions[];
+}
+
+export interface GuildChannelTree {
+  guild_id: string;
+  lease_epoch: number;
+  base_permissions: string;
+  has_view_audit_log: boolean;
+  categories: CategoryGroup[];
+  orphan_threads: ThreadWithPermissions[];
+  bot_username?: string | null;
+}
+
+export type LeaseScopedEventPayload =
+  | {
+      kind: "lease_status";
+      lease_epoch: number;
+      guild_id: string;
+      context_id?: string;
+      active_operation: ActiveOperationKind | null;
+      cancel_requested: boolean;
+    }
+  | {
+      kind: "channel_tree";
+      lease_epoch: number;
+      guild_id: string;
+      context_id?: string;
+      tree: GuildChannelTree;
+    }
+  | {
+      kind: "bot_identity";
+      lease_epoch: number;
+      guild_id: string;
+      context_id?: string;
+      bot_username: string;
+    };
 
 export type MessageContentIntentStatus = "verified" | "limited" | "missing";
 
@@ -175,5 +267,21 @@ export function confirmEnrollmentGuild(
     guildId,
     harvestBaseDir,
     auditExportDir,
+  });
+}
+
+export function getActiveLease(): Promise<LeaseSnapshot | null> {
+  return invoke<LeaseSnapshot | null>("get_active_lease");
+}
+
+export function requestLeaseCancel(expectedEpoch: number): Promise<boolean> {
+  return invoke<boolean>("request_lease_cancel", { expectedEpoch });
+}
+
+export function fetchGuildChannelTree(
+  expectedEpoch: number
+): Promise<GuildChannelTree> {
+  return invoke<GuildChannelTree>("fetch_guild_channel_tree", {
+    expectedEpoch,
   });
 }

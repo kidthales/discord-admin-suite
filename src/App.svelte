@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import AddServerWizard from "./components/AddServerWizard.svelte";
+  import ServerWorkspace from "./components/ServerWorkspace.svelte";
   import VaultHallway from "./components/VaultHallway.svelte";
   import VaultMaintenanceModals from "./components/VaultMaintenanceModals.svelte";
   import { state as studio } from "./lib/state.svelte";
@@ -26,9 +27,7 @@
   {#if studio.activeView === "hallway"}
     <VaultHallway />
   {:else}
-    <section aria-label="Workspace status">
-      <p>{studio.statusLabel} ready.</p>
-    </section>
+    <ServerWorkspace />
   {/if}
 
   <AddServerWizard />
