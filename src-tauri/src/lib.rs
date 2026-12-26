@@ -279,6 +279,29 @@ fn forget_vault_inner<K: KeyringStore, I: IndexStore>(
     registry.forget_vault(context_id).map_err(IpcError::from)
 }
 
+fn update_vault_folders_inner<K: KeyringStore, I: IndexStore>(
+    registry: &VaultRegistry<K, I>,
+    leases_mutex: &Mutex<LeaseManager>,
+    context_id: &str,
+    harvest_base_dir: PathBuf,
+    audit_export_dir: PathBuf,
+) -> Result<ServerVault, IpcError> {
+    let leases = leases_mutex
+        .lock()
+        .map_err(|_| IpcError::lock_poisoned("lease"))?;
+    if let Some(active) = leases.active_snapshot() {
+        if active.context_id == context_id {
+            return Err(IpcError::new(
+                "lease_active",
+                "close the active server safe before changing its archive/export folders",
+            ));
+        }
+    }
+    registry
+        .update_folders(context_id, harvest_base_dir, audit_export_dir)
+        .map_err(IpcError::from)
+}
+
 fn rotate_vault_token_inner<K: KeyringStore, I: IndexStore, T: HttpTransport, C: Clock>(
     registry: &VaultRegistry<K, I>,
     leases_mutex: &Mutex<LeaseManager>,
@@ -608,6 +631,28 @@ async fn forget_vault(
 }
 
 #[tauri::command]
+async fn update_vault_folders(
+    state: State<'_, AppState>,
+    context_id: String,
+    harvest_base_dir: String,
+    audit_export_dir: String,
+) -> Result<ServerVault, IpcError> {
+    let registry = Arc::clone(&state.registry);
+    let leases = Arc::clone(&state.leases);
+    tauri::async_runtime::spawn_blocking(move || {
+        update_vault_folders_inner(
+            &registry,
+            &leases,
+            &context_id,
+            PathBuf::from(harvest_base_dir),
+            PathBuf::from(audit_export_dir),
+        )
+    })
+    .await
+    .map_err(IpcError::task_join)?
+}
+
+#[tauri::command]
 async fn rotate_vault_token(
     state: State<'_, AppState>,
     context_id: String,
@@ -806,6 +851,7 @@ pub fn run() {
             get_active_lease,
             request_lease_cancel,
             forget_vault,
+            update_vault_folders,
             rotate_vault_token,
             validate_token_shape,
             build_bot_invite_url,

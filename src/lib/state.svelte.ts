@@ -1,7 +1,69 @@
-export interface AppInfo {
-  name: string;
-  version: string;
-}
+import {
+  clearEnrollmentCandidate,
+  closeVaultLease,
+  confirmEnrollmentGuild,
+  fetchGuildChannelTree,
+  forgetVault,
+  listVaults,
+  normalizeIpcError,
+  openVaultLease,
+  probeKeyring,
+  recheckEnrollmentIntent,
+  refreshEnrollmentGuilds,
+  requestLeaseCancel,
+  rotateVaultToken,
+  updateVaultFolders,
+  validateTokenShape,
+  verifyEnrollmentCandidate,
+  type AppInfo,
+  type EnrollmentCandidateSnapshot,
+  type GuildChannelTree,
+  type IpcError,
+  type LeaseScopedEventPayload,
+  type LeaseSnapshot,
+  type ServerVault,
+} from "./ipc";
+import { guildLast4 } from "./accent";
+import {
+  MAX_AUDIT_LOG_REASON_LENGTH,
+  getExecutionModeOption,
+  isExecutionModeDestructive,
+  isUnlockPhraseValid,
+  type ExecutionJobState,
+  type ExecutionMode,
+} from "./execution";
+import {
+  createDefaultWorkbenchFilters,
+  filterPreviewMessages,
+  isMessageSpared,
+  type MessagePreviewItem,
+  type WorkbenchFilters,
+} from "./workbench";
+
+export type { AppInfo } from "./ipc";
+
+export type EnrollmentDoor = "choose" | "create_bot" | "paste_token";
+export type EnrollmentStep = "guide" | "token" | "confirm";
+
+export type MaintenanceModalState =
+  | { kind: "none" }
+  | { kind: "rotate"; contextId: string; guildName: string; guildId: string }
+  | {
+      kind: "folders";
+      contextId: string;
+      guildName: string;
+      guildId: string;
+      harvestFolderName: string;
+      harvestBaseDir: string;
+      auditExportDir: string;
+    }
+  | {
+      kind: "forget";
+      contextId: string;
+      guildName: string;
+      guildId: string;
+      harvestFolderName: string;
+    };
 
 const DEFAULT_APP_NAME = "Discord Admin Suite";
 const DEFAULT_APP_VERSION = "0.1.0";
@@ -11,8 +73,78 @@ class StudioState {
   appVersion = $state(DEFAULT_APP_VERSION);
   activeView = $state<"hallway" | "workbench">("hallway");
 
+  vaults = $state<ServerVault[]>([]);
+  vaultsLoaded = $state(false);
+  activeLease = $state<LeaseSnapshot | null>(null);
+  hallwayBusy = $state(false);
+  hallwayError = $state<IpcError | null>(null);
+  hallwayNotice = $state<string | null>(null);
+
+  keyringStatus = $state<"unknown" | "available" | "unavailable">("unknown");
+  keyringError = $state<string | null>(null);
+  keyringTesting = $state(false);
+
+  // Ephemeral UI-only map for vaults that failed reachability with `access_lost`.
+  accessLostIds = $state<Record<string, string>>({});
+
+  // Repeatable 2-door `+ Add Server` wizard state (zero secret persistence).
+  wizardOpen = $state(false);
+  wizardDoor = $state<EnrollmentDoor>("choose");
+  wizardStep = $state<EnrollmentStep>("guide");
+  wizardBusy = $state(false);
+  wizardError = $state<IpcError | null>(null);
+  candidate = $state<EnrollmentCandidateSnapshot | null>(null);
+  selectedGuildId = $state("");
+
+  // Per-vault maintenance modal state.
+  maintenance = $state<MaintenanceModalState>({ kind: "none" });
+  maintenanceBusy = $state(false);
+  maintenanceError = $state<IpcError | null>(null);
+
+  // Single-Safe Server Workspace state (wiped completely on Close Safe).
+  channelTree = $state<GuildChannelTree | null>(null);
+  channelsLoading = $state(false);
+  channelsError = $state<IpcError | null>(null);
+  selectedChannelId = $state<string | null>(null);
+  selectedThreadId = $state<string | null>(null);
+  botUsername = $state<string | null>(null);
+  previewMessageIds = $state<string[]>([]);
+  selectedMessageIds = $state<string[]>([]);
+  activeFilters = $state<Record<string, unknown>>({});
+  previewMessages = $state<MessagePreviewItem[]>([]);
+  sparedMessageIds = $state<string[]>([]);
+  workbenchFilters = $state<WorkbenchFilters>(createDefaultWorkbenchFilters());
+  protectPinnedUnlocked = $state(false);
+  advancedDrawerOpen = $state(false);
+  workspaceClosing = $state(false);
+  workspaceError = $state<IpcError | null>(null);
+  staleEventCount = $state(0);
+
+  // Execution & Confirmation Modal state (MVP 4, wiped on Close Safe).
+  executionModalOpen = $state(false);
+  executionMode = $state<ExecutionMode>("download_then_purge");
+  executionJob = $state<ExecutionJobState | null>(null);
+  executionBusy = $state(false);
+
   statusLabel = $derived(
     this.activeView === "hallway" ? "Vault Hallway" : "Workbench"
+  );
+
+  hasUnavailableKeyring = $derived(this.keyringStatus === "unavailable");
+
+  activeVault = $derived(
+    this.activeLease
+      ? this.vaults.find((v) => v.context_id === this.activeLease?.context_id) ??
+          null
+      : null
+  );
+
+  isJobActive = $derived(
+    this.activeLease !== null && this.activeLease.active_operation !== null
+  );
+
+  canCloseSafe = $derived(
+    this.activeLease !== null && !this.isJobActive && !this.workspaceClosing
   );
 
   setAppInfo(info: AppInfo): void {
@@ -20,10 +152,952 @@ class StudioState {
     this.appVersion = info.version;
   }
 
+  private handlePossibleKeyringError(err: IpcError): void {
+    if (err.code === "keyring_unavailable") {
+      this.keyringStatus = "unavailable";
+      this.keyringError = err.message;
+    }
+  }
+
+  /**
+   * Zero-secret cold boot: invokes ONLY `list_vaults` (0 OS Keyring reads / 0 network calls).
+   */
+  async loadVaults(): Promise<void> {
+    this.hallwayBusy = true;
+    this.hallwayError = null;
+    try {
+      this.vaults = await listVaults();
+      this.vaultsLoaded = true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.hallwayError = ipcErr;
+    } finally {
+      this.hallwayBusy = false;
+    }
+  }
+
+  async retestKeyring(): Promise<boolean> {
+    this.keyringTesting = true;
+    this.keyringError = null;
+    try {
+      await probeKeyring();
+      this.keyringStatus = "available";
+      this.hallwayNotice = "OS credential store is available.";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.keyringStatus = "unavailable";
+      this.keyringError = ipcErr.message;
+      return false;
+    } finally {
+      this.keyringTesting = false;
+    }
+  }
+
+  async openSafe(contextId: string): Promise<boolean> {
+    this.hallwayBusy = true;
+    this.hallwayError = null;
+    this.hallwayNotice = null;
+    try {
+      const lease = await openVaultLease(contextId);
+      this.clearWorkspaceState();
+      this.activeLease = lease;
+      this.botUsername = lease.bot_username ?? null;
+      const nextLost = { ...this.accessLostIds };
+      delete nextLost[contextId];
+      this.accessLostIds = nextLost;
+      this.activeView = "workbench";
+      void this.loadChannelTree();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      if (ipcErr.code === "access_lost") {
+        this.accessLostIds = {
+          ...this.accessLostIds,
+          [contextId]: ipcErr.message,
+        };
+      } else if (ipcErr.code === "credential_missing") {
+        this.vaults = this.vaults.map((v) =>
+          v.context_id === contextId
+            ? { ...v, credential_status: "credential_missing" }
+            : v
+        );
+      }
+      this.hallwayError = ipcErr;
+      return false;
+    } finally {
+      this.hallwayBusy = false;
+    }
+  }
+
+  // ---- Single-Safe Server Workspace ----
+
+  clearWorkspaceState(): void {
+    this.channelTree = null;
+    this.channelsLoading = false;
+    this.channelsError = null;
+    this.selectedChannelId = null;
+    this.selectedThreadId = null;
+    this.botUsername = null;
+    this.previewMessageIds = [];
+    this.selectedMessageIds = [];
+    this.activeFilters = {};
+    this.previewMessages = [];
+    this.sparedMessageIds = [];
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.protectPinnedUnlocked = false;
+    this.advancedDrawerOpen = false;
+    this.workspaceClosing = false;
+    this.workspaceError = null;
+    this.staleEventCount = 0;
+    this.executionModalOpen = false;
+    this.executionMode = "download_then_purge";
+    this.executionJob = null;
+    this.executionBusy = false;
+  }
+
+  // ---- Execution & Confirmation Modal (MVP 4) ----
+
+  openExecutionModal(initialMode?: ExecutionMode): void {
+    if (!this.activeLease) return;
+    if (initialMode) {
+      this.executionMode = initialMode;
+    }
+    this.executionModalOpen = true;
+    this.workspaceError = null;
+  }
+
+  closeExecutionModal(): void {
+    const job = this.executionJob;
+    if (
+      job &&
+      (job.phase === "downloading" ||
+        job.phase === "purging" ||
+        job.phase === "paused" ||
+        job.phase === "draining")
+    ) {
+      return;
+    }
+    this.executionModalOpen = false;
+    if (job && (job.phase === "completed" || job.phase === "cancelled")) {
+      this.executionJob = null;
+    }
+  }
+
+  setExecutionMode(mode: ExecutionMode): void {
+    this.executionMode = mode;
+  }
+
+  startExecution(params: {
+    mode: ExecutionMode;
+    channelId: string;
+    channelName: string;
+    confirmText: string;
+    auditLogReason: string;
+    messages: readonly MessagePreviewItem[];
+    sparedIds: readonly string[];
+    protectPinned: boolean;
+  }): boolean {
+    const lease = this.activeLease;
+    if (!lease) {
+      this.workspaceError = {
+        code: "no_active_lease",
+        message: "Open a server vault before starting an execution job.",
+      };
+      return false;
+    }
+    if (lease.active_operation !== null) {
+      this.workspaceError = {
+        code: "operation_already_active",
+        message: `Another operation (${lease.active_operation}) is already active.`,
+      };
+      return false;
+    }
+
+    if (
+      isExecutionModeDestructive(params.mode) &&
+      !isUnlockPhraseValid(
+        params.confirmText,
+        lease.guild_id,
+        params.channelName
+      )
+    ) {
+      this.workspaceError = {
+        code: "confirmation_mismatch",
+        message: `Type ${guildLast4(lease.guild_id)}/#${params.channelName.replace(/^#/, "")} to unlock this destructive action.`,
+      };
+      return false;
+    }
+
+    const sparedSet = new Set(params.sparedIds);
+    const targeted = params.messages.filter(
+      (m) => !isMessageSpared(m, sparedSet, params.protectPinned)
+    );
+    if (targeted.length === 0) {
+      this.workspaceError = {
+        code: "no_targeted_messages",
+        message: "At least one targeted message is required to execute.",
+      };
+      return false;
+    }
+
+    const totalAttachments = targeted.reduce(
+      (sum, msg) => sum + msg.attachments.length,
+      0
+    );
+    const option = getExecutionModeOption(params.mode);
+    const initialPhase: "downloading" | "purging" = option.downloads_media
+      ? "downloading"
+      : "purging";
+    const activeOp = option.downloads_media
+      ? "harvesting_media"
+      : "purging_messages";
+
+    this.workspaceError = null;
+    this.executionMode = params.mode;
+    this.executionModalOpen = true;
+    this.executionJob = {
+      mode: params.mode,
+      phase: initialPhase,
+      previous_phase: initialPhase,
+      target_channel_id: params.channelId,
+      target_channel_name: params.channelName.replace(/^#/, ""),
+      guild_id: lease.guild_id,
+      guild_name: this.activeVault?.guild_name ?? `Guild •${guildLast4(lease.guild_id)}`,
+      guild_last4: guildLast4(lease.guild_id),
+      lease_epoch: lease.lease_epoch,
+      audit_log_reason: params.auditLogReason
+        .trim()
+        .slice(0, MAX_AUDIT_LOG_REASON_LENGTH),
+      total_messages: targeted.length,
+      downloaded_messages: 0,
+      purged_messages: 0,
+      failed_messages: 0,
+      total_attachments: totalAttachments,
+      downloaded_attachments: 0,
+      paused: false,
+      cancel_requested: false,
+      status_message: option.downloads_media
+        ? "Phase 1: Downloading media attachments to locked archive folder…"
+        : "Purging targeted messages in Discord…",
+    };
+    this.activeLease = {
+      ...lease,
+      active_operation: activeOp,
+      cancel_requested: false,
+    };
+    return true;
+  }
+
+  pauseExecution(): void {
+    const job = this.executionJob;
+    if (!job || (job.phase !== "downloading" && job.phase !== "purging")) {
+      return;
+    }
+    this.executionJob = {
+      ...job,
+      previous_phase: job.phase,
+      phase: "paused",
+      paused: true,
+      status_message: "Paused. In-flight requests have settled.",
+    };
+  }
+
+  resumeExecution(): void {
+    const job = this.executionJob;
+    if (!job || job.phase !== "paused" || job.cancel_requested) return;
+    const resumed = job.previous_phase;
+    this.executionJob = {
+      ...job,
+      phase: resumed,
+      paused: false,
+      status_message:
+        resumed === "downloading"
+          ? "Phase 1: Resumed downloading media attachments…"
+          : "Phase 2: Resumed purging targeted messages…",
+    };
+    if (this.activeLease) {
+      this.activeLease = {
+        ...this.activeLease,
+        active_operation:
+          resumed === "downloading" ? "harvesting_media" : "purging_messages",
+      };
+    }
+  }
+
+  async cancelAndDrainExecution(): Promise<boolean> {
+    const lease = this.activeLease;
+    const job = this.executionJob;
+    if (!lease || !job) return false;
+    if (job.phase === "completed" || job.phase === "cancelled") return false;
+
+    this.executionBusy = true;
+    this.executionJob = {
+      ...job,
+      phase: "draining",
+      paused: false,
+      cancel_requested: true,
+      status_message:
+        "Cancel requested — draining in-flight requests safely before releasing the safe…",
+    };
+    this.activeLease = {
+      ...lease,
+      cancel_requested: true,
+    };
+
+    try {
+      await requestLeaseCancel(lease.lease_epoch);
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.workspaceError = ipcErr;
+      return false;
+    } finally {
+      this.executionBusy = false;
+    }
+  }
+
+  completeExecution(
+    status: "completed" | "cancelled",
+    statusMessage?: string | null
+  ): void {
+    const job = this.executionJob;
+    if (!job) return;
+    this.executionJob = {
+      ...job,
+      phase: status,
+      paused: false,
+      cancel_requested: status === "cancelled" ? true : job.cancel_requested,
+      status_message:
+        statusMessage ??
+        (status === "completed"
+          ? "Execution complete. Safe can now be closed."
+          : "Execution cancelled and drained. Safe can now be closed."),
+    };
+    if (this.activeLease) {
+      this.activeLease = {
+        ...this.activeLease,
+        active_operation: null,
+        cancel_requested: false,
+      };
+    }
+  }
+
+  async loadChannelTree(): Promise<boolean> {
+    const lease = this.activeLease;
+    if (!lease) return false;
+    const expectedEpoch = lease.lease_epoch;
+    const expectedGuildId = lease.guild_id;
+
+    this.channelsLoading = true;
+    this.channelsError = null;
+    try {
+      const tree = await fetchGuildChannelTree(expectedEpoch);
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId ||
+        tree.lease_epoch !== expectedEpoch ||
+        tree.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      this.channelTree = tree;
+      if (tree.bot_username) {
+        this.botUsername = tree.bot_username;
+      }
+      return true;
+    } catch (err) {
+      if (
+        !this.activeLease ||
+        this.activeLease.lease_epoch !== expectedEpoch ||
+        this.activeLease.guild_id !== expectedGuildId
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.channelsError = ipcErr;
+      return false;
+    } finally {
+      if (
+        this.activeLease &&
+        this.activeLease.lease_epoch === expectedEpoch &&
+        this.activeLease.guild_id === expectedGuildId
+      ) {
+        this.channelsLoading = false;
+      }
+    }
+  }
+
+  private syncWorkbenchSelection(): void {
+    const filtered = filterPreviewMessages(
+      this.previewMessages,
+      this.workbenchFilters,
+      this.sparedMessageIds
+    );
+    const sparedSet = new Set(this.sparedMessageIds);
+    this.previewMessageIds = filtered.map((m) => m.id);
+    this.selectedMessageIds = filtered
+      .filter((m) => !isMessageSpared(m, sparedSet, this.workbenchFilters.protect_pinned))
+      .map((m) => m.id);
+    this.activeFilters = { ...this.workbenchFilters };
+  }
+
+  setPreviewMessages(messages: MessagePreviewItem[]): void {
+    this.previewMessages = [...messages];
+    this.sparedMessageIds = [];
+    this.syncWorkbenchSelection();
+  }
+
+  updateWorkbenchFilters(patch: Partial<WorkbenchFilters>): void {
+    const next: WorkbenchFilters = {
+      ...this.workbenchFilters,
+      ...patch,
+    };
+    // Enforce Protect Pinned safety lock: cannot be turned off while locked.
+    if (!this.protectPinnedUnlocked) {
+      next.protect_pinned = true;
+    }
+    this.workbenchFilters = next;
+    this.syncWorkbenchSelection();
+  }
+
+  setProtectPinnedUnlocked(unlocked: boolean): void {
+    this.protectPinnedUnlocked = unlocked;
+    if (!unlocked && !this.workbenchFilters.protect_pinned) {
+      this.workbenchFilters = {
+        ...this.workbenchFilters,
+        protect_pinned: true,
+      };
+    }
+    this.syncWorkbenchSelection();
+  }
+
+  setAdvancedDrawerOpen(open: boolean): void {
+    this.advancedDrawerOpen = open;
+  }
+
+  resetWorkbenchFilters(): void {
+    this.protectPinnedUnlocked = false;
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.syncWorkbenchSelection();
+  }
+
+  toggleSpareMessage(messageId: string): void {
+    const target = this.previewMessages.find((m) => m.id === messageId);
+    if (!target) return;
+    if (this.workbenchFilters.protect_pinned && target.pinned) return;
+
+    if (this.sparedMessageIds.includes(messageId)) {
+      this.sparedMessageIds = this.sparedMessageIds.filter((id) => id !== messageId);
+    } else {
+      this.sparedMessageIds = [...this.sparedMessageIds, messageId];
+    }
+    this.syncWorkbenchSelection();
+  }
+
+  spareAllShown(): void {
+    const shown = filterPreviewMessages(
+      this.previewMessages,
+      this.workbenchFilters,
+      this.sparedMessageIds
+    );
+    const merged = new Set(this.sparedMessageIds);
+    for (const msg of shown) {
+      merged.add(msg.id);
+    }
+    this.sparedMessageIds = Array.from(merged);
+    this.syncWorkbenchSelection();
+  }
+
+  includeAllShown(): void {
+    const shownIds = new Set(
+      filterPreviewMessages(
+        this.previewMessages,
+        this.workbenchFilters,
+        this.sparedMessageIds
+      ).map((m) => m.id)
+    );
+    this.sparedMessageIds = this.sparedMessageIds.filter((id) => !shownIds.has(id));
+    this.syncWorkbenchSelection();
+  }
+
+  selectChannel(channelId: string): void {
+    this.selectedChannelId = channelId;
+    this.selectedThreadId = null;
+    this.protectPinnedUnlocked = false;
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.previewMessages = [];
+    this.sparedMessageIds = [];
+    this.previewMessageIds = [];
+    this.selectedMessageIds = [];
+    this.activeFilters = {};
+  }
+
+  selectThread(parentChannelId: string | null, threadId: string): void {
+    this.selectedChannelId = parentChannelId;
+    this.selectedThreadId = threadId;
+    this.protectPinnedUnlocked = false;
+    this.workbenchFilters = createDefaultWorkbenchFilters();
+    this.previewMessages = [];
+    this.sparedMessageIds = [];
+    this.previewMessageIds = [];
+    this.selectedMessageIds = [];
+    this.activeFilters = {};
+  }
+
+  /**
+   * `lease_epoch`-fenced IPC event handler. Rejects any event missing an active lease
+   * or carrying a mismatched `lease_epoch`, `guild_id`, or `context_id`.
+   */
+  handleLeaseEvent(event: LeaseScopedEventPayload): boolean {
+    const lease = this.activeLease;
+    if (!lease) {
+      this.staleEventCount += 1;
+      return false;
+    }
+    if (
+      event.lease_epoch !== lease.lease_epoch ||
+      event.guild_id !== lease.guild_id ||
+      (event.context_id !== undefined && event.context_id !== lease.context_id)
+    ) {
+      this.staleEventCount += 1;
+      return false;
+    }
+
+    if (event.kind === "lease_status") {
+      this.activeLease = {
+        ...lease,
+        active_operation: event.active_operation,
+        cancel_requested: event.cancel_requested,
+      };
+      return true;
+    }
+
+    if (event.kind === "channel_tree") {
+      if (
+        event.tree.lease_epoch !== lease.lease_epoch ||
+        event.tree.guild_id !== lease.guild_id
+      ) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      this.channelTree = event.tree;
+      if (event.tree.bot_username) {
+        this.botUsername = event.tree.bot_username;
+      }
+      return true;
+    }
+
+    if (event.kind === "bot_identity") {
+      this.botUsername = event.bot_username;
+      return true;
+    }
+
+    if (event.kind === "execution_progress") {
+      const job = this.executionJob;
+      if (!job) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      if (job.lease_epoch !== lease.lease_epoch) {
+        this.staleEventCount += 1;
+        return false;
+      }
+      const nextPhase = event.phase;
+      const nextPrev =
+        nextPhase === "downloading" || nextPhase === "purging"
+          ? nextPhase
+          : job.previous_phase;
+      this.executionJob = {
+        ...job,
+        phase: nextPhase,
+        previous_phase: nextPrev,
+        downloaded_messages: event.downloaded_messages,
+        purged_messages: event.purged_messages,
+        failed_messages: event.failed_messages,
+        downloaded_attachments: event.downloaded_attachments,
+        paused: nextPhase === "paused",
+        cancel_requested:
+          nextPhase === "draining" || nextPhase === "cancelled"
+            ? true
+            : job.cancel_requested,
+        status_message: event.message ?? job.status_message,
+      };
+      if (nextPhase === "completed" || nextPhase === "cancelled") {
+        this.activeLease = {
+          ...lease,
+          active_operation: null,
+          cancel_requested: false,
+        };
+      } else {
+        const nextOp =
+          nextPhase === "purging" ? "purging_messages" : "harvesting_media";
+        this.activeLease = {
+          ...lease,
+          active_operation: nextOp,
+          cancel_requested:
+            nextPhase === "draining" ? true : lease.cancel_requested,
+        };
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  async closeSafe(): Promise<boolean> {
+    const lease = this.activeLease;
+    if (!lease || this.workspaceClosing) return false;
+    if (lease.active_operation !== null) {
+      this.workspaceError = {
+        code: "close_blocked",
+        message: `Cannot close safe while "${lease.active_operation}" is active.`,
+      };
+      return false;
+    }
+
+    this.workspaceClosing = true;
+    this.workspaceError = null;
+    try {
+      await closeVaultLease(lease.lease_epoch);
+      this.activeLease = null;
+      this.clearWorkspaceState();
+      this.activeView = "hallway";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.workspaceError = ipcErr;
+      return false;
+    } finally {
+      this.workspaceClosing = false;
+    }
+  }
+
+  // ---- Enrollment Wizard ----
+
+  openAddServerWizard(): void {
+    this.wizardOpen = true;
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardBusy = false;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    this.hallwayNotice = null;
+  }
+
+  selectWizardDoor(door: Exclude<EnrollmentDoor, "choose">): void {
+    this.wizardDoor = door;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    this.wizardStep = door === "create_bot" ? "guide" : "token";
+  }
+
+  advanceToTokenStep(): void {
+    this.wizardError = null;
+    this.wizardStep = "token";
+  }
+
+  backToDoorChoice(): void {
+    void this.clearStagedCandidate();
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+  }
+
+  async closeAddServerWizard(): Promise<void> {
+    this.wizardOpen = false;
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardBusy = false;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    await this.clearStagedCandidate();
+  }
+
+  private async clearStagedCandidate(): Promise<void> {
+    try {
+      await clearEnrollmentCandidate();
+    } catch {
+      // Best-effort zeroization cleanup on dialog dismiss.
+    }
+  }
+
+  private applyCandidateSnapshot(snapshot: EnrollmentCandidateSnapshot): void {
+    this.candidate = snapshot;
+    if (snapshot.gate.state === "ready_single_guild") {
+      this.selectedGuildId = snapshot.gate.guild.guild_id;
+    } else if (snapshot.gate.state === "select_guild") {
+      const firstAvailable = snapshot.gate.choices.find(
+        (c) => c.existing_context_id === null
+      );
+      this.selectedGuildId = firstAvailable
+        ? firstAvailable.guild.guild_id
+        : "";
+    } else {
+      this.selectedGuildId = "";
+    }
+  }
+
+  async verifyToken(rawToken: string): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      await validateTokenShape(rawToken);
+      const snapshot = await verifyEnrollmentCandidate(rawToken);
+      this.applyCandidateSnapshot(snapshot);
+      this.wizardStep = "confirm";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async recheckIntent(): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      const snapshot = await recheckEnrollmentIntent();
+      this.applyCandidateSnapshot(snapshot);
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      if (ipcErr.code === "unauthorized" || ipcErr.code === "no_enrollment_candidate") {
+        this.candidate = null;
+        this.wizardStep = "token";
+      }
+      this.wizardError = ipcErr;
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async refreshGuilds(): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      const snapshot = await refreshEnrollmentGuilds();
+      this.applyCandidateSnapshot(snapshot);
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      if (ipcErr.code === "unauthorized" || ipcErr.code === "no_enrollment_candidate") {
+        this.candidate = null;
+        this.wizardStep = "token";
+      }
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async confirmEnrollment(
+    guildId: string,
+    harvestBaseDir: string,
+    auditExportDir: string
+  ): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      const vault = await confirmEnrollmentGuild(
+        guildId,
+        harvestBaseDir.trim(),
+        auditExportDir.trim()
+      );
+      this.vaults = [...this.vaults, vault];
+      this.hallwayNotice = `Enrolled "${vault.guild_name}" (•${vault.guild_id.slice(-4)}).`;
+      this.wizardOpen = false;
+      this.wizardDoor = "choose";
+      this.wizardStep = "guide";
+      this.candidate = null;
+      this.selectedGuildId = "";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async steerDuplicateToRotate(existingContextId: string): Promise<void> {
+    const existing = this.vaults.find((v) => v.context_id === existingContextId);
+    await this.closeAddServerWizard();
+    if (existing) {
+      this.openRotateModal(existing);
+    } else {
+      this.hallwayError = {
+        code: "vault_not_found",
+        message: "Enrolled vault not found in current hallway index.",
+      };
+    }
+  }
+
+  // ---- Maintenance Modals ----
+
+  openRotateModal(vault: ServerVault): void {
+    this.maintenanceError = null;
+    this.maintenance = {
+      kind: "rotate",
+      contextId: vault.context_id,
+      guildName: vault.guild_name,
+      guildId: vault.guild_id,
+    };
+  }
+
+  openFoldersModal(vault: ServerVault): void {
+    this.maintenanceError = null;
+    this.maintenance = {
+      kind: "folders",
+      contextId: vault.context_id,
+      guildName: vault.guild_name,
+      guildId: vault.guild_id,
+      harvestFolderName: vault.harvest_folder_name,
+      harvestBaseDir: vault.harvest_base_dir,
+      auditExportDir: vault.audit_export_dir,
+    };
+  }
+
+  openForgetModal(vault: ServerVault): void {
+    this.maintenanceError = null;
+    this.maintenance = {
+      kind: "forget",
+      contextId: vault.context_id,
+      guildName: vault.guild_name,
+      guildId: vault.guild_id,
+      harvestFolderName: vault.harvest_folder_name,
+    };
+  }
+
+  closeMaintenanceModal(): void {
+    this.maintenance = { kind: "none" };
+    this.maintenanceBusy = false;
+    this.maintenanceError = null;
+    this.clearWorkspaceState();
+  }
+
+  async submitRotateToken(contextId: string, newToken: string): Promise<boolean> {
+    this.maintenanceBusy = true;
+    this.maintenanceError = null;
+    try {
+      await validateTokenShape(newToken);
+      const updated = await rotateVaultToken(contextId, newToken);
+      this.vaults = this.vaults.map((v) =>
+        v.context_id === updated.context_id ? updated : v
+      );
+      const nextLost = { ...this.accessLostIds };
+      delete nextLost[contextId];
+      this.accessLostIds = nextLost;
+      this.hallwayNotice = `Rotated token for "${updated.guild_name}" (•${updated.guild_id.slice(-4)}).`;
+      this.closeMaintenanceModal();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.maintenanceError = ipcErr;
+      return false;
+    } finally {
+      this.maintenanceBusy = false;
+    }
+  }
+
+  async submitUpdateFolders(
+    contextId: string,
+    harvestBaseDir: string,
+    auditExportDir: string
+  ): Promise<boolean> {
+    this.maintenanceBusy = true;
+    this.maintenanceError = null;
+    try {
+      const updated = await updateVaultFolders(
+        contextId,
+        harvestBaseDir.trim(),
+        auditExportDir.trim()
+      );
+      this.vaults = this.vaults.map((v) =>
+        v.context_id === updated.context_id ? updated : v
+      );
+      this.hallwayNotice = `Updated folders for "${updated.guild_name}".`;
+      this.closeMaintenanceModal();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.maintenanceError = ipcErr;
+      return false;
+    } finally {
+      this.maintenanceBusy = false;
+    }
+  }
+
+  async submitForgetVault(contextId: string): Promise<boolean> {
+    this.maintenanceBusy = true;
+    this.maintenanceError = null;
+    try {
+      const removed = await forgetVault(contextId);
+      this.vaults = this.vaults.filter((v) => v.context_id !== contextId);
+      const nextLost = { ...this.accessLostIds };
+      delete nextLost[contextId];
+      this.accessLostIds = nextLost;
+      this.hallwayNotice = `Forgot "${removed.guild_name}". Existing archive and export files on disk were preserved.`;
+      this.closeMaintenanceModal();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.maintenanceError = ipcErr;
+      return false;
+    } finally {
+      this.maintenanceBusy = false;
+    }
+  }
+
   reset(): void {
     this.appName = DEFAULT_APP_NAME;
     this.appVersion = DEFAULT_APP_VERSION;
     this.activeView = "hallway";
+    this.vaults = [];
+    this.vaultsLoaded = false;
+    this.activeLease = null;
+    this.hallwayBusy = false;
+    this.hallwayError = null;
+    this.hallwayNotice = null;
+    this.keyringStatus = "unknown";
+    this.keyringError = null;
+    this.keyringTesting = false;
+    this.accessLostIds = {};
+    this.wizardOpen = false;
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardBusy = false;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    this.maintenance = { kind: "none" };
+    this.maintenanceBusy = false;
+    this.maintenanceError = null;
+    this.clearWorkspaceState();
   }
 }
 
