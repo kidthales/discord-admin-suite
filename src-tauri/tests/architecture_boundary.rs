@@ -215,8 +215,14 @@ fn discord_core_has_no_tauri_imports_or_global_credential_statics() {
 
     let mut files = Vec::new();
     let read_res = collect_rs_files(&core_dir, 0, &mut files);
-    assert!(read_res.is_ok(), "failed to walk discord_core: {read_res:?}");
-    assert!(!files.is_empty(), "expected at least one .rs file in discord_core");
+    assert!(
+        read_res.is_ok(),
+        "failed to walk discord_core: {read_res:?}"
+    );
+    assert!(
+        !files.is_empty(),
+        "expected at least one .rs file in discord_core"
+    );
 
     let mut failures = Vec::new();
     for file in files {
@@ -246,7 +252,9 @@ fn boundary_scanner_catches_tauri_and_global_statics() {
     assert!(!find_violations("use tauri_plugin_single_instance::init;").is_empty());
     assert!(!find_violations("static TOKEN: OnceLock<String> = OnceLock::new();").is_empty());
     assert!(!find_violations("static TOKEN: OnceCell<String> = OnceCell::new();").is_empty());
-    assert!(!find_violations("static TOKEN: LazyLock<String> = LazyLock::new(String::new);").is_empty());
+    assert!(
+        !find_violations("static TOKEN: LazyLock<String> = LazyLock::new(String::new);").is_empty()
+    );
     assert!(!find_violations("thread_local! { static TOKEN: String = String::new(); }").is_empty());
     assert!(!find_violations("static mut TOKEN: Option<String> = None;").is_empty());
 }

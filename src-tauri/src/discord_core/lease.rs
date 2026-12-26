@@ -17,6 +17,7 @@ use crate::discord_core::vault_registry::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -217,7 +218,11 @@ impl ContextLease {
     }
 
     /// Returns a non-secret snapshot suitable for UI/IPC reporting.
-    pub fn snapshot(&self, active_operation: Option<ActiveOperationKind>, cancel_requested: bool) -> LeaseSnapshot {
+    pub fn snapshot(
+        &self,
+        active_operation: Option<ActiveOperationKind>,
+        cancel_requested: bool,
+    ) -> LeaseSnapshot {
         LeaseSnapshot {
             context_id: self.context_id.clone(),
             guild_id: self.guild_id.clone(),
@@ -289,7 +294,7 @@ impl ContextLease {
 pub struct LeaseManager {
     current_epoch: u64,
     next_operation_id: u64,
-    active: Option<ContextLease>,
+    active: Option<Arc<ContextLease>>,
     active_operation: Option<ActiveOperation>,
 }
 
@@ -334,7 +339,17 @@ impl LeaseManager {
 
     /// Borrows the active `ContextLease`, failing closed with `Unleased` if closed.
     pub fn active_lease(&self) -> Result<&ContextLease, FirewallViolation> {
-        self.active.as_ref().ok_or(FirewallViolation::Unleased)
+        self.active.as_deref().ok_or(FirewallViolation::Unleased)
+    }
+
+    /// Clones a shared handle to the active `ContextLease` so callers can drop the
+    /// `LeaseManager` mutex before blocking I/O while keeping `close_lease` guarded by
+    /// an active `OperationToken`.
+    pub fn active_lease_arc(&self) -> Result<Arc<ContextLease>, FirewallViolation> {
+        self.active
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(FirewallViolation::Unleased)
     }
 
     /// Verifies that a lease is active and matches `(guild_id, lease_epoch)`.
@@ -401,7 +416,7 @@ impl LeaseManager {
         };
         let snapshot = lease.snapshot(None, false);
         self.current_epoch = next_epoch;
-        self.active = Some(lease);
+        self.active = Some(Arc::new(lease));
         self.active_operation = None;
         Ok(snapshot)
     }

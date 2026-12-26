@@ -507,11 +507,7 @@ impl InvalidRequestBreaker {
         }
     }
 
-    fn check_open(
-        &mut self,
-        now: Instant,
-        config: &GovernorConfig,
-    ) -> Result<(), ClientError> {
+    fn check_open(&mut self, now: Instant, config: &GovernorConfig) -> Result<(), ClientError> {
         self.prune(now, config.invalid_request_window);
         if let Some(until) = self.tripped_until {
             let remaining = until.saturating_duration_since(now);
@@ -696,7 +692,9 @@ fn is_shared_rate_limit(response: &HttpResponse) -> bool {
 }
 
 fn parse_u32_header(response: &HttpResponse, name: &str) -> Option<u32> {
-    response.header(name).and_then(|v| v.trim().parse::<u32>().ok())
+    response
+        .header(name)
+        .and_then(|v| v.trim().parse::<u32>().ok())
 }
 
 fn parse_rate_limit_body(body: &str) -> Option<RateLimitBody> {
@@ -724,11 +722,7 @@ pub struct DiscordRestClient<T: HttpTransport, C: Clock = SystemClock> {
 }
 
 /// Allowlisted pre-lease Discord API v10 endpoints permitted for ephemeral onboarding probes.
-const ALLOWED_ENROLLMENT_PATHS: &[&str] = &[
-    "/users/@me",
-    "/applications/@me",
-    "/users/@me/guilds",
-];
+const ALLOWED_ENROLLMENT_PATHS: &[&str] = &["/users/@me", "/applications/@me", "/users/@me/guilds"];
 
 impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
     /// Creates a new governed Discord REST client with custom transport, clock, and config.
@@ -760,6 +754,11 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             config,
             state: Mutex::new(GovernorState::default()),
         })
+    }
+
+    /// Returns a reference to the client's monotonic clock and sleep implementation.
+    pub fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Returns a non-secret snapshot of bucket, global quota, and circuit-breaker state.
@@ -803,11 +802,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         }
         validate_api_path(&req.path)?;
 
-        let url = format!(
-            "{}{}",
-            self.config.base_url.trim_end_matches('/'),
-            req.path
-        );
+        let url = format!("{}{}", self.config.base_url.trim_end_matches('/'), req.path);
         let mut headers = vec![
             (
                 "Authorization".to_string(),
@@ -849,11 +844,15 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         let before = guard.buckets.len();
         guard.buckets.retain(|id, state| {
             let is_channel_bucket = id.major_param().starts_with("channel:");
-            let expired = state.in_flight == 0
-                && state.reset_at.is_none_or(|reset_at| now >= reset_at);
+            let expired =
+                state.in_flight == 0 && state.reset_at.is_none_or(|reset_at| now >= reset_at);
             !(is_channel_bucket && expired)
         });
-        let remaining_buckets = guard.buckets.keys().cloned().collect::<std::collections::HashSet<_>>();
+        let remaining_buckets = guard
+            .buckets
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         guard.route_hashes.retain(|key, hash| {
             if !key.major_param.starts_with("channel:") {
                 return true;
@@ -892,7 +891,10 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             method: HttpMethod::Get,
             url,
             headers: vec![
-                ("Authorization".to_string(), format!("Bot {}", bot_token.as_str())),
+                (
+                    "Authorization".to_string(),
+                    format!("Bot {}", bot_token.as_str()),
+                ),
                 ("User-Agent".to_string(), DISCORD_USER_AGENT.to_string()),
             ],
             body: None,
@@ -997,9 +999,8 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                     }
                     if global.recent_requests.len() >= self.config.global_limit_per_sec as usize {
                         if let Some(&oldest) = global.recent_requests.front() {
-                            let release_at = oldest
-                                .checked_add(self.config.global_window)
-                                .unwrap_or(now);
+                            let release_at =
+                                oldest.checked_add(self.config.global_window).unwrap_or(now);
                             wait_needed =
                                 wait_needed.max(release_at.saturating_duration_since(now));
                         }
@@ -1117,8 +1118,9 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                 bucket_id.clone()
             }
         });
-        let rotated_away_from_reserved =
-            reserved_still_at.as_ref().is_some_and(|id| id != &bucket_id);
+        let rotated_away_from_reserved = reserved_still_at
+            .as_ref()
+            .is_some_and(|id| id != &bucket_id);
         if reservation.reserved_bucket && rotated_away_from_reserved {
             if let Some(ref prev_id) = reserved_still_at {
                 if let Some(bucket) = guard.buckets.get_mut(prev_id) {
@@ -1370,20 +1372,21 @@ mod tests {
                 .lock()
                 .map_err(|_| TransportError::Connection("mock lock poisoned".to_string()))?;
             guard.recorded.push(request.clone());
-            guard
-                .responses
-                .pop_front()
-                .unwrap_or_else(|| {
-                    Ok(HttpResponse {
-                        status: 200,
-                        headers: Vec::new(),
-                        body: "{}".to_string(),
-                    })
+            guard.responses.pop_front().unwrap_or_else(|| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: "{}".to_string(),
                 })
+            })
         }
     }
 
-    fn make_vault(context_id: &str, guild_id: &str, bot_app_id: &str) -> Result<ServerVault, String> {
+    fn make_vault(
+        context_id: &str,
+        guild_id: &str,
+        bot_app_id: &str,
+    ) -> Result<ServerVault, String> {
         Ok(ServerVault {
             context_id: context_id.to_string(),
             guild_id: Snowflake::parse(guild_id).map_err(|e| e.to_string())?,
@@ -1469,7 +1472,10 @@ mod tests {
             encode_audit_log_reason("Purge spam: \r\n100% done!"),
             "Purge%20spam%3A%20%0D%0A100%25%20done%21"
         );
-        assert_eq!(encode_audit_log_reason("safe-token_1.0~ok"), "safe-token_1.0~ok");
+        assert_eq!(
+            encode_audit_log_reason("safe-token_1.0~ok"),
+            "safe-token_1.0~ok"
+        );
 
         // 511 ASCII chars + 2 multi-byte emoji => cap keeps exactly 511 ASCII + 1 full emoji.
         let mut raw = "a".repeat(511);
@@ -1493,8 +1499,9 @@ mod tests {
         );
         transport.push_response(200, vec![("x-ratelimit-bucket", "abc")], r#"{"ok":true}"#);
 
-        let client = DiscordRestClient::new(transport.clone(), clock.clone(), GovernorConfig::default())
-            .map_err(|e| e.to_string())?;
+        let client =
+            DiscordRestClient::new(transport.clone(), clock.clone(), GovernorConfig::default())
+                .map_err(|e| e.to_string())?;
         let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
         let lease = mgr.active_lease().map_err(|e| e.to_string())?;
         let req = simple_request(
@@ -1567,22 +1574,37 @@ mod tests {
             epoch_b,
         )?;
 
-        client.execute_authorized(lease_a, &req_a_c1).map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease_a, &req_a_c1)
+            .map_err(|e| e.to_string())?;
         assert!(clock.sleeps().is_empty());
 
-        client.execute_authorized(lease_a, &req_a_c2).map_err(|e| e.to_string())?;
-        assert!(clock.sleeps().is_empty(), "different major_param must not wait");
+        client
+            .execute_authorized(lease_a, &req_a_c2)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            clock.sleeps().is_empty(),
+            "different major_param must not wait"
+        );
 
-        client.execute_authorized(lease_b, &req_b_c1).map_err(|e| e.to_string())?;
-        assert!(clock.sleeps().is_empty(), "different bot_app_id must not wait");
+        client
+            .execute_authorized(lease_b, &req_b_c1)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            clock.sleeps().is_empty(),
+            "different bot_app_id must not wait"
+        );
 
-        client.execute_authorized(lease_a, &req_a_c1).map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease_a, &req_a_c1)
+            .map_err(|e| e.to_string())?;
         assert_eq!(clock.sleeps(), vec![Duration::from_millis(2_150)]);
         Ok(())
     }
 
     #[test]
-    fn shared_bucket_hash_coalesces_two_routes_for_same_bot_and_major_param() -> Result<(), String> {
+    fn shared_bucket_hash_coalesces_two_routes_for_same_bot_and_major_param() -> Result<(), String>
+    {
         let clock = FakeClock::new();
         let transport = MockTransport::default();
         transport.push_response(
@@ -1628,12 +1650,18 @@ mod tests {
             epoch,
         )?;
 
-        client.execute_authorized(lease, &r1).map_err(|e| e.to_string())?;
-        client.execute_authorized(lease, &r2).map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease, &r1)
+            .map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease, &r2)
+            .map_err(|e| e.to_string())?;
         assert!(clock.sleeps().is_empty());
 
         // Now r1 must wait for the reset set by r2 because both share hash "h1".
-        client.execute_authorized(lease, &r1).map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease, &r1)
+            .map_err(|e| e.to_string())?;
         assert_eq!(clock.sleeps(), vec![Duration::from_millis(3_150)]);
         Ok(())
     }
@@ -1666,23 +1694,30 @@ mod tests {
         )?;
 
         for _ in 0..50 {
-            client.execute_authorized(lease_a, &req_a).map_err(|e| e.to_string())?;
+            client
+                .execute_authorized(lease_a, &req_a)
+                .map_err(|e| e.to_string())?;
         }
         assert!(clock.sleeps().is_empty());
 
         // APP_B still has full 50 req/s quota while APP_A is saturated.
-        client.execute_authorized(lease_b, &req_b).map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease_b, &req_b)
+            .map_err(|e| e.to_string())?;
         assert!(clock.sleeps().is_empty());
 
         // Advance 250ms; 51st request for APP_A must wait remaining 750ms.
         clock.advance(Duration::from_millis(250));
-        client.execute_authorized(lease_a, &req_a).map_err(|e| e.to_string())?;
+        client
+            .execute_authorized(lease_a, &req_a)
+            .map_err(|e| e.to_string())?;
         assert_eq!(clock.sleeps(), vec![Duration::from_millis(750)]);
         Ok(())
     }
 
     #[test]
-    fn host_ip_circuit_breaker_trips_across_bots_on_401_403_429_and_recovers() -> Result<(), String> {
+    fn host_ip_circuit_breaker_trips_across_bots_on_401_403_429_and_recovers() -> Result<(), String>
+    {
         let clock = FakeClock::new();
         let transport = MockTransport::default();
         transport.push_response(401, vec![], "{}");
@@ -1704,11 +1739,35 @@ mod tests {
         let (mgr_b, epoch_b) = open_test_lease(GUILD_B, APP_B)?;
         let lease_b = mgr_b.active_lease().map_err(|e| e.to_string())?;
 
-        let req_a = simple_request("GET /users/@me", "/users/@me", MajorParam::None, Some(GUILD_A), epoch_a)?;
-        let req_b = simple_request("GET /users/@me", "/users/@me", MajorParam::None, Some(GUILD_B), epoch_b)?;
+        let req_a = simple_request(
+            "GET /users/@me",
+            "/users/@me",
+            MajorParam::None,
+            Some(GUILD_A),
+            epoch_a,
+        )?;
+        let req_b = simple_request(
+            "GET /users/@me",
+            "/users/@me",
+            MajorParam::None,
+            Some(GUILD_B),
+            epoch_b,
+        )?;
 
-        assert_eq!(client.execute_authorized(lease_a, &req_a).map_err(|e| e.to_string())?.status, 401);
-        assert_eq!(client.execute_authorized(lease_b, &req_b).map_err(|e| e.to_string())?.status, 403);
+        assert_eq!(
+            client
+                .execute_authorized(lease_a, &req_a)
+                .map_err(|e| e.to_string())?
+                .status,
+            401
+        );
+        assert_eq!(
+            client
+                .execute_authorized(lease_b, &req_b)
+                .map_err(|e| e.to_string())?
+                .status,
+            403
+        );
         let third = client.execute_authorized(lease_a, &req_a);
         assert!(matches!(
             third,
@@ -1722,7 +1781,10 @@ mod tests {
         // Subsequent request from APP_B must fail closed BEFORE hitting transport.
         let calls_before = transport.recorded().len();
         let blocked = client.execute_authorized(lease_b, &req_b);
-        assert!(matches!(blocked, Err(ClientError::CircuitBreakerOpen { .. })));
+        assert!(matches!(
+            blocked,
+            Err(ClientError::CircuitBreakerOpen { .. })
+        ));
         assert_eq!(transport.recorded().len(), calls_before);
 
         // After cooldown elapses, breaker closes and requests resume.
@@ -1745,7 +1807,13 @@ mod tests {
         let lease = mgr.active_lease().map_err(|e| e.to_string())?;
 
         // Stale epoch rejected before transport.
-        let stale = simple_request("GET /users/@me", "/users/@me", MajorParam::None, Some(GUILD_A), epoch + 1)?;
+        let stale = simple_request(
+            "GET /users/@me",
+            "/users/@me",
+            MajorParam::None,
+            Some(GUILD_A),
+            epoch + 1,
+        )?;
         assert!(matches!(
             client.execute_authorized(lease, &stale),
             Err(ClientError::Firewall(FirewallViolation::StaleEpoch { .. }))
@@ -1761,7 +1829,9 @@ mod tests {
         )?;
         assert!(matches!(
             client.execute_authorized(lease, &foreign_major),
-            Err(ClientError::Firewall(FirewallViolation::ForeignGuild { .. }))
+            Err(ClientError::Firewall(
+                FirewallViolation::ForeignGuild { .. }
+            ))
         ));
 
         // Traversal path rejected.
@@ -1798,7 +1868,10 @@ mod tests {
             Some("Cleanup%20test%0D%0Aheader")
         );
         let dbg = format!("{:?}", recorded[0]);
-        assert!(!dbg.contains(CANARY_TOKEN), "Authorization header leaked in Debug output");
+        assert!(
+            !dbg.contains(CANARY_TOKEN),
+            "Authorization header leaked in Debug output"
+        );
         assert!(dbg.contains("[REDACTED]"));
         Ok(())
     }
@@ -1817,15 +1890,27 @@ mod tests {
             max_retries: 0,
             ..GovernorConfig::default()
         };
-        let client = DiscordRestClient::new(transport, clock.clone(), config)
-            .map_err(|e| e.to_string())?;
+        let client =
+            DiscordRestClient::new(transport, clock.clone(), config).map_err(|e| e.to_string())?;
         let (mgr_a, epoch_a) = open_test_lease(GUILD_A, APP_A)?;
         let lease_a = mgr_a.active_lease().map_err(|e| e.to_string())?;
         let (mgr_b, epoch_b) = open_test_lease(GUILD_B, APP_B)?;
         let lease_b = mgr_b.active_lease().map_err(|e| e.to_string())?;
 
-        let req_a = simple_request("GET /users/@me", "/users/@me", MajorParam::None, Some(GUILD_A), epoch_a)?;
-        let req_b = simple_request("GET /users/@me", "/users/@me", MajorParam::None, Some(GUILD_B), epoch_b)?;
+        let req_a = simple_request(
+            "GET /users/@me",
+            "/users/@me",
+            MajorParam::None,
+            Some(GUILD_A),
+            epoch_a,
+        )?;
+        let req_b = simple_request(
+            "GET /users/@me",
+            "/users/@me",
+            MajorParam::None,
+            Some(GUILD_B),
+            epoch_b,
+        )?;
 
         let exhausted = client.execute_authorized(lease_a, &req_a);
         assert!(matches!(
@@ -1864,18 +1949,42 @@ mod tests {
             invalid_request_cooldown: Duration::from_secs(60),
             ..GovernorConfig::default()
         };
-        let client = DiscordRestClient::new(transport, clock.clone(), config)
-            .map_err(|e| e.to_string())?;
+        let client =
+            DiscordRestClient::new(transport, clock.clone(), config).map_err(|e| e.to_string())?;
         let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
         let lease = mgr.active_lease().map_err(|e| e.to_string())?;
-        let req = simple_request("GET /users/@me", "/users/@me", MajorParam::None, Some(GUILD_A), epoch)?;
+        let req = simple_request(
+            "GET /users/@me",
+            "/users/@me",
+            MajorParam::None,
+            Some(GUILD_A),
+            epoch,
+        )?;
 
-        assert_eq!(client.execute_authorized(lease, &req).map_err(|e| e.to_string())?.status, 401);
-        assert_eq!(client.execute_authorized(lease, &req).map_err(|e| e.to_string())?.status, 403);
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            401
+        );
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            403
+        );
         clock.advance(Duration::from_secs(600));
 
         // Old 2 entries expired, so the 3rd invalid status counts as 1/3 and does not trip.
-        assert_eq!(client.execute_authorized(lease, &req).map_err(|e| e.to_string())?.status, 401);
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            401
+        );
         let snap = client.snapshot().map_err(|e| e.to_string())?;
         assert_eq!(snap.invalid_requests_in_window, 1);
         assert!(!snap.circuit_breaker_open);
@@ -1889,10 +1998,7 @@ mod tests {
         let transport = MockTransport::default();
         transport.push_response(
             429,
-            vec![
-                ("retry-after", "0.2"),
-                ("x-ratelimit-scope", "shared"),
-            ],
+            vec![("retry-after", "0.2"), ("x-ratelimit-scope", "shared")],
             r#"{"retry_after":0.2,"global":false}"#,
         );
         transport.push_response(200, vec![], "{}");
@@ -2105,8 +2211,8 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_probe_honors_rate_limit_headers_and_path_base_url_validation()
-    -> Result<(), String> {
+    fn enrollment_probe_honors_rate_limit_headers_and_path_base_url_validation(
+    ) -> Result<(), String> {
         // Invalid base_url rejected at construction.
         let bad_cfg = GovernorConfig {
             base_url: "ftp://discord.com/api/v10".to_string(),
@@ -2196,11 +2302,23 @@ mod tests {
             .map_err(|e| e.to_string())?;
 
         // Not yet expired.
-        assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 0);
+        assert_eq!(
+            client.prune_expired_buckets().map_err(|e| e.to_string())?,
+            0
+        );
         // Advance past 650ms reset_at.
         clock.advance(Duration::from_secs(1));
-        assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 1);
-        assert_eq!(client.snapshot().map_err(|e| e.to_string())?.tracked_buckets, 0);
+        assert_eq!(
+            client.prune_expired_buckets().map_err(|e| e.to_string())?,
+            1
+        );
+        assert_eq!(
+            client
+                .snapshot()
+                .map_err(|e| e.to_string())?
+                .tracked_buckets,
+            0
+        );
         Ok(())
     }
 
@@ -2261,7 +2379,10 @@ mod tests {
             200
         );
         assert_eq!(
-            client.snapshot().map_err(|e| e.to_string())?.tracked_buckets,
+            client
+                .snapshot()
+                .map_err(|e| e.to_string())?
+                .tracked_buckets,
             2
         );
 
@@ -2269,9 +2390,15 @@ mod tests {
         // Because `h1.in_flight` was decremented to 0 despite the mid-flight rotation to `h2`,
         // `prune_expired_buckets` must remove `h1` and keep only `h2`.
         clock.advance(Duration::from_secs(1));
-        assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 1);
         assert_eq!(
-            client.snapshot().map_err(|e| e.to_string())?.tracked_buckets,
+            client.prune_expired_buckets().map_err(|e| e.to_string())?,
+            1
+        );
+        assert_eq!(
+            client
+                .snapshot()
+                .map_err(|e| e.to_string())?
+                .tracked_buckets,
             1
         );
         Ok(())
