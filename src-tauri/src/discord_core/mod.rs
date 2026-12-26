@@ -6,6 +6,8 @@
 
 use serde::Serialize;
 
+pub mod vault_registry;
+
 /// Non-sensitive metadata describing the running application core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppInfo {
