@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 
+pub mod lease;
 pub mod vault_registry;
 
 /// Non-sensitive metadata describing the running application core.
