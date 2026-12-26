@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 
+pub mod client;
 pub mod lease;
 pub mod vault_registry;
 
