@@ -15,10 +15,14 @@
 //!   5. Bot member-specific overwrite (`id == bot_user_id`).
 //!   6. Active threads (`10`, `11`, `12`) inherit overwrites from their same-guild `parent_id`.
 
+use crate::discord_core::client::{
+    AuthorizedRequest, ClientError, Clock, DiscordRestClient, HttpMethod, HttpTransport, MajorParam,
+};
 use crate::discord_core::lease::{ContextLease, FirewallViolation};
 use crate::discord_core::vault_registry::Snowflake;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
+use thiserror::Error;
 
 /// `ADMINISTRATOR` (`1 << 3`) — bypasses all channel overwrites.
 pub const PERM_ADMINISTRATOR: u64 = 1 << 3;
@@ -105,11 +109,54 @@ mod decimal_u64 {
 }
 
 /// Discord overwrite target discriminator (`0` = role, `1` = member).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Serializes as `snake_case` (`"role"` / `"member"`) for IPC and deserializes both Discord
+/// API v10 integer discriminators (`0` / `1`) and `snake_case` strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverwriteKind {
     Role,
     Member,
+}
+
+impl<'de> Deserialize<'de> for OverwriteKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OverwriteKindVisitor;
+
+        impl serde::de::Visitor<'_> for OverwriteKindVisitor {
+            type Value = OverwriteKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("overwrite type 0/1 or \"role\"/\"member\"")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(OverwriteKind::Role),
+                    1 => Ok(OverwriteKind::Member),
+                    other => Err(E::custom(format!("invalid Discord overwrite type {other}"))),
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                match v {
+                    0 => Ok(OverwriteKind::Role),
+                    1 => Ok(OverwriteKind::Member),
+                    other => Err(E::custom(format!("invalid Discord overwrite type {other}"))),
+                }
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "role" | "0" => Ok(OverwriteKind::Role),
+                    "member" | "1" => Ok(OverwriteKind::Member),
+                    other => Err(E::custom(format!("invalid overwrite kind '{other}'"))),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(OverwriteKindVisitor)
+    }
 }
 
 /// Minimal role record used to compute base guild permissions.
@@ -124,6 +171,7 @@ pub struct GuildRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionOverwrite {
     pub id: Snowflake,
+    #[serde(alias = "type")]
     pub kind: OverwriteKind,
     #[serde(with = "decimal_u64")]
     pub allow: u64,
@@ -137,6 +185,7 @@ pub struct GuildChannel {
     pub id: Snowflake,
     pub guild_id: Snowflake,
     pub name: String,
+    #[serde(alias = "type")]
     pub channel_type: u8,
     #[serde(default)]
     pub parent_id: Option<Snowflake>,
@@ -307,13 +356,19 @@ pub fn evaluate_channel_permissions(
     let effective = apply_channel_overwrites(base, lease.guild_id(), member, overwrites);
     let is_administrator = effective & PERM_ADMINISTRATOR != 0;
     let can_view_channel = is_administrator || (effective & PERM_VIEW_CHANNEL != 0);
-    // Discord implicitly blocks channel reads/writes when VIEW_CHANNEL is denied.
-    let can_read_history =
-        is_administrator || (can_view_channel && effective & PERM_READ_MESSAGE_HISTORY != 0);
-    let can_manage_messages =
-        is_administrator || (can_view_channel && effective & PERM_MANAGE_MESSAGES != 0);
+    let requires_connect = matches!(
+        channel.channel_type,
+        CHANNEL_TYPE_GUILD_VOICE | CHANNEL_TYPE_GUILD_STAGE_VOICE
+    );
+    let has_connect = is_administrator || !requires_connect || (effective & PERM_CONNECT != 0);
+    // Discord implicitly blocks channel reads/writes when VIEW_CHANNEL is denied,
+    // and blocks voice/stage text access when CONNECT is denied.
+    let can_read_history = is_administrator
+        || (can_view_channel && has_connect && effective & PERM_READ_MESSAGE_HISTORY != 0);
+    let can_manage_messages = is_administrator
+        || (can_view_channel && has_connect && effective & PERM_MANAGE_MESSAGES != 0);
     let can_manage_threads =
-        is_administrator || (can_view_channel && effective & PERM_MANAGE_THREADS != 0);
+        is_administrator || (can_view_channel && has_connect && effective & PERM_MANAGE_THREADS != 0);
 
     let mut missing_for_scan = Vec::new();
     let mut missing_for_purge = Vec::new();
@@ -321,6 +376,10 @@ pub fn evaluate_channel_permissions(
     if !can_view_channel {
         missing_for_scan.push("VIEW_CHANNEL".to_string());
         missing_for_purge.push("VIEW_CHANNEL".to_string());
+    }
+    if requires_connect && !has_connect {
+        missing_for_scan.push("CONNECT".to_string());
+        missing_for_purge.push("CONNECT".to_string());
     }
     if !can_read_history {
         missing_for_scan.push("READ_MESSAGE_HISTORY".to_string());
@@ -486,6 +545,189 @@ pub fn build_guild_channel_tree(
         categories,
         orphan_threads,
     })
+}
+
+/// Errors produced when fetching guild channels, threads, roles, and member context via REST.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PermissionFetchError {
+    #[error(transparent)]
+    Firewall(#[from] FirewallViolation),
+
+    #[error(transparent)]
+    Client(#[from] ClientError),
+
+    #[error("bot lost access to guild on '{endpoint}' (HTTP {status})")]
+    AccessLost { endpoint: &'static str, status: u16 },
+
+    #[error("Discord API request failed for '{endpoint}' with HTTP {status}")]
+    UnexpectedHttpStatus { endpoint: &'static str, status: u16 },
+
+    #[error("failed to parse Discord response from '{endpoint}': {reason}")]
+    InvalidResponse {
+        endpoint: &'static str,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ActiveThreadsPayload {
+    #[serde(default)]
+    threads: Vec<GuildChannel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BotUserIdPayload {
+    id: Snowflake,
+}
+
+#[derive(Debug, Deserialize)]
+struct GuildMemberRolesPayload {
+    #[serde(default)]
+    roles: Vec<Snowflake>,
+}
+
+fn fetch_authorized_json<T: HttpTransport, C: Clock>(
+    client: &DiscordRestClient<T, C>,
+    lease: &ContextLease,
+    endpoint: &'static str,
+    req: &AuthorizedRequest,
+) -> Result<String, PermissionFetchError> {
+    let resp = client.execute_authorized(lease, req)?;
+    match resp.status {
+        200..=299 => Ok(resp.body),
+        401 | 403 | 404 => Err(PermissionFetchError::AccessLost {
+            endpoint,
+            status: resp.status,
+        }),
+        status => Err(PermissionFetchError::UnexpectedHttpStatus { endpoint, status }),
+    }
+}
+
+/// Fetches guild channels, active threads, roles, and the bot's guild member roles through
+/// `DiscordRestClient::execute_authorized` and computes the guild-scoped permission tree.
+pub fn fetch_guild_channel_tree<T: HttpTransport, C: Clock>(
+    client: &DiscordRestClient<T, C>,
+    lease: &ContextLease,
+    expected_epoch: u64,
+) -> Result<GuildChannelTree, PermissionFetchError> {
+    lease.verify_epoch(expected_epoch)?;
+    let guild_id = lease.guild_id().clone();
+
+    let channels_body = fetch_authorized_json(
+        client,
+        lease,
+        "/guilds/{guild_id}/channels",
+        &AuthorizedRequest {
+            method: HttpMethod::Get,
+            route: "GET /guilds/{guild_id}/channels".to_string(),
+            path: format!("/guilds/{guild_id}/channels"),
+            major_param: MajorParam::Guild(guild_id.clone()),
+            target_guild_id: Some(guild_id.clone()),
+            expected_epoch,
+            body: None,
+            audit_log_reason: None,
+        },
+    )?;
+    let channels: Vec<GuildChannel> = serde_json::from_str(&channels_body).map_err(|err| {
+        PermissionFetchError::InvalidResponse {
+            endpoint: "/guilds/{guild_id}/channels",
+            reason: err.to_string(),
+        }
+    })?;
+
+    let threads_body = fetch_authorized_json(
+        client,
+        lease,
+        "/guilds/{guild_id}/threads/active",
+        &AuthorizedRequest {
+            method: HttpMethod::Get,
+            route: "GET /guilds/{guild_id}/threads/active".to_string(),
+            path: format!("/guilds/{guild_id}/threads/active"),
+            major_param: MajorParam::Guild(guild_id.clone()),
+            target_guild_id: Some(guild_id.clone()),
+            expected_epoch,
+            body: None,
+            audit_log_reason: None,
+        },
+    )?;
+    let active_threads: ActiveThreadsPayload =
+        serde_json::from_str(&threads_body).map_err(|err| {
+            PermissionFetchError::InvalidResponse {
+                endpoint: "/guilds/{guild_id}/threads/active",
+                reason: err.to_string(),
+            }
+        })?;
+
+    let roles_body = fetch_authorized_json(
+        client,
+        lease,
+        "/guilds/{guild_id}/roles",
+        &AuthorizedRequest {
+            method: HttpMethod::Get,
+            route: "GET /guilds/{guild_id}/roles".to_string(),
+            path: format!("/guilds/{guild_id}/roles"),
+            major_param: MajorParam::Guild(guild_id.clone()),
+            target_guild_id: Some(guild_id.clone()),
+            expected_epoch,
+            body: None,
+            audit_log_reason: None,
+        },
+    )?;
+    let roles: Vec<GuildRole> =
+        serde_json::from_str(&roles_body).map_err(|err| PermissionFetchError::InvalidResponse {
+            endpoint: "/guilds/{guild_id}/roles",
+            reason: err.to_string(),
+        })?;
+
+    let me_body = fetch_authorized_json(
+        client,
+        lease,
+        "/users/@me",
+        &AuthorizedRequest {
+            method: HttpMethod::Get,
+            route: "GET /users/@me".to_string(),
+            path: "/users/@me".to_string(),
+            major_param: MajorParam::None,
+            target_guild_id: None,
+            expected_epoch,
+            body: None,
+            audit_log_reason: None,
+        },
+    )?;
+    let bot_user: BotUserIdPayload =
+        serde_json::from_str(&me_body).map_err(|err| PermissionFetchError::InvalidResponse {
+            endpoint: "/users/@me",
+            reason: err.to_string(),
+        })?;
+
+    let member_body = fetch_authorized_json(
+        client,
+        lease,
+        "/guilds/{guild_id}/members/{user_id}",
+        &AuthorizedRequest {
+            method: HttpMethod::Get,
+            route: "GET /guilds/{guild_id}/members/{user_id}".to_string(),
+            path: format!("/guilds/{guild_id}/members/{}", bot_user.id),
+            major_param: MajorParam::Guild(guild_id.clone()),
+            target_guild_id: Some(guild_id),
+            expected_epoch,
+            body: None,
+            audit_log_reason: None,
+        },
+    )?;
+    let member_payload: GuildMemberRolesPayload =
+        serde_json::from_str(&member_body).map_err(|err| PermissionFetchError::InvalidResponse {
+            endpoint: "/guilds/{guild_id}/members/{user_id}",
+            reason: err.to_string(),
+        })?;
+
+    let member = BotMemberContext {
+        bot_user_id: bot_user.id,
+        role_ids: member_payload.roles,
+    };
+
+    build_guild_channel_tree(lease, &channels, &active_threads.threads, &roles, &member)
+        .map_err(PermissionFetchError::from)
 }
 
 #[cfg(test)]
@@ -804,6 +1046,177 @@ mod tests {
             r#"{{"id":"{GUILD_A}","permissions":17180992640}}"#
         ));
         assert!(numeric_err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn discord_v10_wire_payload_deserializes_integer_type_and_overwrite_discriminators()
+    -> Result<(), String> {
+        let v10_channel_json = format!(
+            r#"{{
+                "id": "{CHAN_GENERAL}",
+                "guild_id": "{GUILD_A}",
+                "name": "voice-lounge",
+                "type": 2,
+                "parent_id": "{CAT_1}",
+                "position": 3,
+                "permission_overwrites": [
+                    {{"id": "{GUILD_A}", "type": 0, "allow": "1024", "deny": "1048576"}},
+                    {{"id": "{BOT_USER}", "type": 1, "allow": "1048576", "deny": "0"}}
+                ]
+            }}"#
+        );
+        let ch: GuildChannel =
+            serde_json::from_str(&v10_channel_json).map_err(|e| e.to_string())?;
+        assert_eq!(ch.channel_type, CHANNEL_TYPE_GUILD_VOICE);
+        assert_eq!(ch.permission_overwrites.len(), 2);
+        assert_eq!(ch.permission_overwrites[0].kind, OverwriteKind::Role);
+        assert_eq!(ch.permission_overwrites[0].deny, PERM_CONNECT);
+        assert_eq!(ch.permission_overwrites[1].kind, OverwriteKind::Member);
+        assert_eq!(ch.permission_overwrites[1].allow, PERM_CONNECT);
+
+        // Invalid Discord overwrite type discriminator must be rejected.
+        let bad_ow = format!(r#"{{"id":"{GUILD_A}","type":99,"allow":"0","deny":"0"}}"#);
+        assert!(serde_json::from_str::<PermissionOverwrite>(&bad_ow).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn voice_and_stage_channels_require_connect_permission_unless_administrator()
+    -> Result<(), String> {
+        let mgr = open_lease(GUILD_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let roles = vec![GuildRole {
+            id: sf(GUILD_A)?,
+            permissions: PERM_VIEW_CHANNEL | PERM_READ_MESSAGE_HISTORY | PERM_MANAGE_MESSAGES,
+        }];
+        let member = BotMemberContext {
+            bot_user_id: sf(BOT_USER)?,
+            role_ids: Vec::new(),
+        };
+
+        for channel_type in [CHANNEL_TYPE_GUILD_VOICE, CHANNEL_TYPE_GUILD_STAGE_VOICE] {
+            let voice = GuildChannel {
+                id: sf(CHAN_GENERAL)?,
+                guild_id: sf(GUILD_A)?,
+                name: "voice-chat".to_string(),
+                channel_type,
+                parent_id: None,
+                position: 0,
+                permission_overwrites: Vec::new(),
+            };
+            let report = evaluate_channel_permissions(lease, &voice, None, &roles, &member)
+                .map_err(|e| e.to_string())?;
+            assert!(report.can_view_channel);
+            assert!(!report.can_read_history);
+            assert!(!report.can_manage_messages);
+            assert!(report.missing_for_scan.contains(&"CONNECT".to_string()));
+            assert!(report.missing_for_purge.contains(&"CONNECT".to_string()));
+
+            // Granting CONNECT unlocks scan and purge.
+            let mut voice_with_connect = voice;
+            voice_with_connect.permission_overwrites.push(PermissionOverwrite {
+                id: sf(BOT_USER)?,
+                kind: OverwriteKind::Member,
+                allow: PERM_CONNECT,
+                deny: 0,
+            });
+            let ok_report =
+                evaluate_channel_permissions(lease, &voice_with_connect, None, &roles, &member)
+                    .map_err(|e| e.to_string())?;
+            assert!(ok_report.can_read_history);
+            assert!(ok_report.can_manage_messages);
+            assert!(ok_report.missing_for_scan.is_empty());
+            assert!(ok_report.missing_for_purge.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_guild_channel_tree_parses_v10_rest_responses_under_active_lease() -> Result<(), String>
+    {
+        use crate::discord_core::client::{
+            Clock, GovernorConfig, HttpRequest, HttpResponse, HttpTransport, TransportError,
+        };
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone)]
+        struct FixedClock(Instant);
+        impl Clock for FixedClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+            fn sleep(&self, _d: Duration) {}
+        }
+
+        #[derive(Clone, Default)]
+        struct QueueTransport(Arc<Mutex<VecDeque<(u16, String)>>>);
+        impl QueueTransport {
+            fn push(&self, status: u16, body: String) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push_back((status, body));
+                }
+            }
+        }
+        impl HttpTransport for QueueTransport {
+            fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                let (status, body) = self
+                    .0
+                    .lock()
+                    .map_err(|_| TransportError::Connection("poisoned".to_string()))?
+                    .pop_front()
+                    .unwrap_or((404, "{}".to_string()));
+                Ok(HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body,
+                })
+            }
+        }
+
+        let mgr = open_lease(GUILD_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+
+        let transport = QueueTransport::default();
+        // 1. GET /guilds/{id}/channels
+        transport.push(
+            200,
+            format!(
+                r#"[
+                    {{"id":"{CAT_1}","guild_id":"{GUILD_A}","name":"Main","type":4,"position":0}},
+                    {{"id":"{CHAN_GENERAL}","guild_id":"{GUILD_A}","name":"voice-text","type":2,"parent_id":"{CAT_1}","position":1,"permission_overwrites":[{{"id":"{GUILD_A}","type":0,"allow":"0","deny":"1048576"}}]}}
+                ]"#
+            ),
+        );
+        // 2. GET /guilds/{id}/threads/active
+        transport.push(200, r#"{"threads":[],"members":[]}"#.to_string());
+        // 3. GET /guilds/{id}/roles
+        transport.push(
+            200,
+            format!(r#"[{{"id":"{GUILD_A}","permissions":"17180992640"}}]"#),
+        );
+        // 4. GET /users/@me
+        transport.push(200, format!(r#"{{"id":"{BOT_USER}"}}"#));
+        // 5. GET /guilds/{id}/members/{bot_user}
+        transport.push(200, r#"{"roles":[]}"#.to_string());
+
+        let client = DiscordRestClient::new(
+            transport,
+            FixedClock(Instant::now()),
+            GovernorConfig::default(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let tree = fetch_guild_channel_tree(&client, lease, lease.lease_epoch())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(tree.guild_id.as_str(), GUILD_A);
+        assert_eq!(tree.categories.len(), 1);
+        assert_eq!(tree.categories[0].channels.len(), 1);
+        let voice_perms = &tree.categories[0].channels[0].permissions;
+        assert!(!voice_perms.can_read_history);
+        assert!(voice_perms.missing_for_scan.contains(&"CONNECT".to_string()));
         Ok(())
     }
 }

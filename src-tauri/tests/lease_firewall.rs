@@ -6,7 +6,6 @@ use discord_admin_suite_lib::discord_core::vault_registry::{
     Snowflake, VaultError, VaultIndex, VaultRegistry,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
@@ -103,8 +102,8 @@ fn sample_vault(context_id: &str, guild_id: &str, app_id: &str) -> ServerVault {
         guild_name: "Buddy Guild".to_string(),
         bot_app_id: snowflake(app_id),
         harvest_folder_name: format!("buddy-guild_{guild_id}"),
-        harvest_base_dir: PathBuf::from("/tmp/harvest"),
-        audit_export_dir: PathBuf::from("/tmp/audit"),
+        harvest_base_dir: std::env::temp_dir().join("harvest"),
+        audit_export_dir: std::env::temp_dir().join("audit"),
         credential_status: CredentialStatus::Present,
         enrolled_at_unix_ms: 1_700_000_000_000,
         token_rotated_at_unix_ms: 1_700_000_000_000,
@@ -120,8 +119,8 @@ fn setup_registry_with_two_vaults() -> (Arc<Mutex<SpyState>>, VaultRegistry<SpyK
         guild_id: snowflake(GUILD_A),
         guild_name: "Alpha Server".to_string(),
         bot_app_id: snowflake(APP_A),
-        harvest_base_dir: PathBuf::from("/tmp/harvest-a"),
-        audit_export_dir: PathBuf::from("/tmp/audit-a"),
+        harvest_base_dir: std::env::temp_dir().join("harvest-a"),
+        audit_export_dir: std::env::temp_dir().join("audit-a"),
         bot_token: Zeroizing::new(CANARY_TOKEN_A.to_string()),
         now_unix_ms: 1_700_000_000_001,
     });
@@ -132,8 +131,8 @@ fn setup_registry_with_two_vaults() -> (Arc<Mutex<SpyState>>, VaultRegistry<SpyK
         guild_id: snowflake(GUILD_B),
         guild_name: "Beta Server".to_string(),
         bot_app_id: snowflake(APP_B),
-        harvest_base_dir: PathBuf::from("/tmp/harvest-b"),
-        audit_export_dir: PathBuf::from("/tmp/audit-b"),
+        harvest_base_dir: std::env::temp_dir().join("harvest-b"),
+        audit_export_dir: std::env::temp_dir().join("audit-b"),
         bot_token: Zeroizing::new(CANARY_TOKEN_B.to_string()),
         now_unix_ms: 1_700_000_000_002,
     });

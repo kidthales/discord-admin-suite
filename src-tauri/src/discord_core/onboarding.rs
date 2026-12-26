@@ -13,13 +13,13 @@
 use crate::discord_core::client::{ClientError, Clock, DiscordRestClient, HttpTransport};
 use crate::discord_core::permissions::COMBINED_BOT_PERMISSIONS;
 use crate::discord_core::vault_registry::{
-    EnrollVaultRequest, IndexStore, KeyringStore, ServerVault, Snowflake, VaultError,
-    VaultRegistry,
+    validate_dir_path, EnrollVaultRequest, IndexStore, KeyringStore, ServerVault, Snowflake,
+    VaultError, VaultRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -493,20 +493,17 @@ pub fn refresh_candidate_guilds<T: HttpTransport, C: Clock>(
     Ok(guilds)
 }
 
-/// Consumes an ephemeral `EnrollmentCandidate` and commits a single confirmed guild using
-/// Keyring-first compensated dual-write ordering.
-///
-/// Fails closed (leaving `0` Keyring or disk writes) if `Message Content Intent` is disabled,
-/// `selected_guild_id` is absent from the candidate, or `selected_guild_id` is already enrolled.
-/// Because `candidate` is taken by value, its `Zeroizing<String>` token is wiped on return.
-pub fn confirm_and_enroll<K: KeyringStore, I: IndexStore>(
-    candidate: EnrollmentCandidate,
+/// Validates all recoverable pre-commit invariants against a borrowed `&EnrollmentCandidate`
+/// so callers (such as Tauri IPC handlers) can preserve the staged candidate on recoverable
+/// errors (`MessageContentIntentMissing`, `GuildNotInCandidate`, `DuplicateGuild`, or invalid
+/// directory paths) instead of destroying it prematurely.
+pub fn validate_enrollment_confirmation<K: KeyringStore, I: IndexStore>(
+    candidate: &EnrollmentCandidate,
     selected_guild_id: &Snowflake,
-    harvest_base_dir: PathBuf,
-    audit_export_dir: PathBuf,
-    now_unix_ms: u64,
+    harvest_base_dir: &Path,
+    audit_export_dir: &Path,
     registry: &VaultRegistry<K, I>,
-) -> Result<ServerVault, OnboardingError> {
+) -> Result<CandidateGuild, OnboardingError> {
     if !candidate.intent_status.is_enabled() {
         return Err(OnboardingError::MessageContentIntentMissing {
             bot_app_id: candidate.bot_app_id.to_string(),
@@ -522,12 +519,40 @@ pub fn confirm_and_enroll<K: KeyringStore, I: IndexStore>(
         })?
         .clone();
 
+    validate_dir_path("harvest_base_dir", harvest_base_dir)?;
+    validate_dir_path("audit_export_dir", audit_export_dir)?;
+
     if let Some(existing) = registry.find_by_guild_id(selected_guild_id)? {
         return Err(OnboardingError::DuplicateGuild {
             guild_id: selected_guild_id.to_string(),
             existing_context_id: existing.context_id,
         });
     }
+
+    Ok(selected_guild)
+}
+
+/// Consumes an ephemeral `EnrollmentCandidate` and commits a single confirmed guild using
+/// Keyring-first compensated dual-write ordering.
+///
+/// Fails closed (leaving `0` Keyring or disk writes) if `Message Content Intent` is disabled,
+/// `selected_guild_id` is absent from the candidate, or `selected_guild_id` is already enrolled.
+/// Because `candidate` is taken by value, its `Zeroizing<String>` token is wiped on return.
+pub fn confirm_and_enroll<K: KeyringStore, I: IndexStore>(
+    candidate: EnrollmentCandidate,
+    selected_guild_id: &Snowflake,
+    harvest_base_dir: PathBuf,
+    audit_export_dir: PathBuf,
+    now_unix_ms: u64,
+    registry: &VaultRegistry<K, I>,
+) -> Result<ServerVault, OnboardingError> {
+    let selected_guild = validate_enrollment_confirmation(
+        &candidate,
+        selected_guild_id,
+        &harvest_base_dir,
+        &audit_export_dir,
+        registry,
+    )?;
 
     let EnrollmentCandidate {
         bot_token,

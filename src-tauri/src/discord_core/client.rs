@@ -197,6 +197,86 @@ pub trait HttpTransport {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 
+/// Default connect timeout for the production `reqwest` transport.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default total request timeout for the production `reqwest` transport.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Production blocking HTTP transport backed by `reqwest` with redirects disabled so
+/// `Authorization` headers are never forwarded to third-party origins.
+#[derive(Debug, Clone)]
+pub struct ReqwestTransport {
+    client: reqwest::blocking::Client,
+}
+
+impl ReqwestTransport {
+    /// Constructs a production HTTP transport with strict timeouts and zero redirects.
+    pub fn new() -> Result<Self, TransportError> {
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|err| TransportError::Connection(err.to_string()))?;
+        Ok(Self { client })
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let method = match request.method {
+            HttpMethod::Get => reqwest::Method::GET,
+            HttpMethod::Post => reqwest::Method::POST,
+            HttpMethod::Put => reqwest::Method::PUT,
+            HttpMethod::Patch => reqwest::Method::PATCH,
+            HttpMethod::Delete => reqwest::Method::DELETE,
+        };
+
+        let mut builder = self.client.request(method, &request.url);
+        for (name, value) in &request.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        if let Some(body) = &request.body {
+            builder = builder.body(body.clone());
+        }
+
+        let response = builder.send().map_err(|err| {
+            if err.is_timeout() {
+                TransportError::Timeout(err.to_string())
+            } else if err.is_builder() {
+                TransportError::InvalidUrl(err.to_string())
+            } else {
+                TransportError::Connection(err.to_string())
+            }
+        })?;
+
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_string(), val.to_string()))
+            })
+            .collect();
+        let body = response.text().map_err(|err| {
+            if err.is_timeout() {
+                TransportError::Timeout(err.to_string())
+            } else {
+                TransportError::Connection(err.to_string())
+            }
+        })?;
+
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
 /// Discord REST major parameter distinguishing rate-limit buckets.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -326,13 +406,45 @@ pub enum ClientError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum BucketOwner {
+    BotApp(Snowflake),
+    EnrollmentProbe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GovernedKey {
+    owner: BucketOwner,
+    route: String,
+    major_param: String,
+}
+
+impl From<BucketKey> for GovernedKey {
+    fn from(value: BucketKey) -> Self {
+        Self {
+            owner: BucketOwner::BotApp(value.bot_app_id),
+            route: value.route,
+            major_param: value.major_param,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum BucketId {
-    Route(BucketKey),
+    Route(GovernedKey),
     Hash {
-        bot_app_id: Snowflake,
+        owner: BucketOwner,
         bucket_hash: String,
         major_param: String,
     },
+}
+
+impl BucketId {
+    fn major_param(&self) -> &str {
+        match self {
+            Self::Route(key) => &key.major_param,
+            Self::Hash { major_param, .. } => major_param,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -356,9 +468,9 @@ struct InvalidRequestBreaker {
 
 #[derive(Debug, Default)]
 struct GovernorState {
-    route_hashes: HashMap<BucketKey, String>,
+    route_hashes: HashMap<GovernedKey, String>,
     buckets: HashMap<BucketId, BucketState>,
-    global_quotas: HashMap<Snowflake, GlobalQuotaState>,
+    global_quotas: HashMap<BucketOwner, GlobalQuotaState>,
     invalid_breaker: InvalidRequestBreaker,
 }
 
@@ -494,11 +606,42 @@ fn is_rfc3986_unreserved(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
 }
 
+fn validate_base_url(base_url: &str) -> Result<(), ClientError> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() != base_url.len()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return Err(ClientError::InvalidConfig(
+            "base_url must be non-empty and contain no whitespace or control characters",
+        ));
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or(ClientError::InvalidConfig(
+            "base_url must begin with https:// or http://",
+        ))?;
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err(ClientError::InvalidConfig(
+            "base_url must include a non-empty host",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_api_path(path: &str) -> Result<(), ClientError> {
     if path.is_empty() || !path.starts_with('/') {
         return Err(ClientError::InvalidPath {
             path: path.to_string(),
             reason: "path must start with '/'",
+        });
+    }
+    if path.starts_with("//") {
+        return Err(ClientError::InvalidPath {
+            path: path.to_string(),
+            reason: "path must not be scheme-relative ('//')",
         });
     }
     if path.contains("://") {
@@ -507,13 +650,20 @@ fn validate_api_path(path: &str) -> Result<(), ClientError> {
             reason: "path must not contain a URL scheme",
         });
     }
-    if path.contains('\\') || path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if path.contains('\\') || path.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err(ClientError::InvalidPath {
             path: path.to_string(),
-            reason: "path must not contain backslashes or control characters",
+            reason: "path must not contain backslashes, spaces, or control characters",
         });
     }
     let path_without_query = path.split(['?', '#']).next().unwrap_or(path);
+    let lower = path_without_query.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err(ClientError::InvalidPath {
+            path: path.to_string(),
+            reason: "path must not contain percent-encoded traversal sequences",
+        });
+    }
     if path_without_query.split('/').any(|seg| seg == "..") {
         return Err(ClientError::InvalidPath {
             path: path.to_string(),
@@ -527,6 +677,13 @@ fn is_invalid_status(status: u16) -> bool {
     matches!(status, 401 | 403 | 429)
 }
 
+fn is_shared_rate_limit(response: &HttpResponse) -> bool {
+    response.status == 429
+        && response
+            .header("x-ratelimit-scope")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("shared"))
+}
+
 fn parse_u32_header(response: &HttpResponse, name: &str) -> Option<u32> {
     response.header(name).and_then(|v| v.trim().parse::<u32>().ok())
 }
@@ -535,10 +692,10 @@ fn parse_rate_limit_body(body: &str) -> Option<RateLimitBody> {
     serde_json::from_str::<RateLimitBody>(body).ok()
 }
 
-fn resolve_bucket_id(route_hashes: &HashMap<BucketKey, String>, key: &BucketKey) -> BucketId {
+fn resolve_bucket_id(route_hashes: &HashMap<GovernedKey, String>, key: &GovernedKey) -> BucketId {
     if let Some(hash) = route_hashes.get(key) {
         BucketId::Hash {
-            bot_app_id: key.bot_app_id.clone(),
+            owner: key.owner.clone(),
             bucket_hash: hash.clone(),
             major_param: key.major_param.clone(),
         }
@@ -565,6 +722,7 @@ const ALLOWED_ENROLLMENT_PATHS: &[&str] = &[
 impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
     /// Creates a new governed Discord REST client with custom transport, clock, and config.
     pub fn new(transport: T, clock: C, config: GovernorConfig) -> Result<Self, ClientError> {
+        validate_base_url(&config.base_url)?;
         if config.global_limit_per_sec == 0 {
             return Err(ClientError::InvalidConfig(
                 "global_limit_per_sec must be greater than 0",
@@ -664,17 +822,46 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             headers,
             body: req.body.clone(),
         };
-        let bucket_key = BucketKey::new(lease.bot_app_id().clone(), &req.route, &req.major_param);
+        let bucket_key: GovernedKey =
+            BucketKey::new(lease.bot_app_id().clone(), &req.route, &req.major_param).into();
         self.execute_governed(&bucket_key, &http_request)
+    }
+
+    /// Prunes expired channel/thread bucket entries from governor state (e.g. on lease close)
+    /// so long-lived desktop sessions do not retain stale per-channel buckets indefinitely.
+    pub fn prune_expired_buckets(&self) -> Result<usize, ClientError> {
+        let now = self.clock.now();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ClientError::StateLockPoisoned)?;
+        let before = guard.buckets.len();
+        guard.buckets.retain(|id, state| {
+            let is_channel_bucket = id.major_param().starts_with("channel:");
+            let expired = state.reset_at.is_some_and(|reset_at| now >= reset_at);
+            !(is_channel_bucket && expired)
+        });
+        let remaining_buckets = guard.buckets.keys().cloned().collect::<std::collections::HashSet<_>>();
+        guard.route_hashes.retain(|key, hash| {
+            if !key.major_param.starts_with("channel:") {
+                return true;
+            }
+            let hash_id = BucketId::Hash {
+                owner: key.owner.clone(),
+                bucket_hash: hash.clone(),
+                major_param: key.major_param.clone(),
+            };
+            remaining_buckets.contains(&hash_id)
+        });
+        Ok(before.saturating_sub(guard.buckets.len()))
     }
 
     /// Executes an allowlisted pre-lease onboarding probe (`GET /users/@me`,
     /// `GET /applications/@me`, or `GET /users/@me/guilds`).
     ///
-    /// Because no `ContextLease` exists yet during ephemeral enrollment, this method accepts
-    /// a `Zeroizing<String>` bot token solely for the three read-only discovery endpoints while
-    /// still enforcing `validate_api_path`, `429` float-second retry-after backoff, and the
-    /// shared host-IP invalid-request (`401`/`403`/`429`) circuit breaker.
+    /// Routes through the unified governed pipeline so `x-ratelimit-*` headers, `429`
+    /// float-second retry-after backoff, and the shared host-IP invalid-request circuit breaker
+    /// apply identically to pre-lease probes.
     pub fn execute_enrollment_probe(
         &self,
         path: &str,
@@ -699,95 +886,31 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             body: None,
         };
 
-        let mut attempts = 0usize;
-        loop {
-            {
-                let now = self.clock.now();
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| ClientError::StateLockPoisoned)?;
-                guard.invalid_breaker.check_open(now, &self.config)?;
-            }
-
-            let response = self.transport.execute(&request)?;
-            let now = self.clock.now();
-
-            let (retry_delay, breaker_err) = {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| ClientError::StateLockPoisoned)?;
-
-                let mut delay = None;
-                if response.status == 429 {
-                    let parsed_body = parse_rate_limit_body(&response.body);
-                    let retry_ms_res = if let Some(raw_header) = response.header("retry-after") {
-                        Some(parse_retry_after_ms(raw_header))
-                    } else if let Some(body_secs) = parsed_body.as_ref().and_then(|b| b.retry_after) {
-                        Some(retry_after_secs_to_ms(body_secs, &body_secs.to_string()))
-                    } else {
-                        response
-                            .header("x-ratelimit-reset-after")
-                            .and_then(|raw| parse_retry_after_ms(raw).ok())
-                            .map(Ok)
-                    };
-
-                    if let Some(res) = retry_ms_res {
-                        match res {
-                            Ok(ms) => delay = Some(Duration::from_millis(ms)),
-                            Err(err) => {
-                                guard.invalid_breaker.record_invalid(now, &self.config)?;
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
-
-                let b_err = if is_invalid_status(response.status) {
-                    guard
-                        .invalid_breaker
-                        .record_invalid(now, &self.config)
-                        .err()
-                } else {
-                    None
-                };
-
-                (delay, b_err)
-            };
-
-            if let Some(err) = breaker_err {
-                return Err(err);
-            }
-
-            if response.status != 429 {
-                return Ok(response);
-            }
-
-            attempts += 1;
-            if attempts > self.config.max_retries {
-                return Err(ClientError::RateLimitExhausted {
-                    route: format!("GET {path}"),
-                    attempts,
-                });
-            }
-
-            let delay = retry_delay.ok_or_else(|| ClientError::MissingRetryAfter {
-                route: format!("GET {path}"),
-            })?;
-            self.clock.sleep(delay);
-        }
+        let bucket_key = GovernedKey {
+            owner: BucketOwner::EnrollmentProbe,
+            route: format!("GET {path}"),
+            major_param: String::new(),
+        };
+        self.execute_governed(&bucket_key, &request)
     }
 
     fn execute_governed(
         &self,
-        bucket_key: &BucketKey,
+        bucket_key: &GovernedKey,
         request: &HttpRequest,
     ) -> Result<HttpResponse, ClientError> {
         let mut attempts = 0usize;
         loop {
-            self.acquire_slot(bucket_key)?;
-            let response = self.transport.execute(request)?;
+            let reserved_bucket = self.acquire_slot(bucket_key)?;
+            let response = match self.transport.execute(request) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if reserved_bucket {
+                        self.release_unused_bucket_slot(bucket_key);
+                    }
+                    return Err(ClientError::Transport(err));
+                }
+            };
             let now = self.clock.now();
 
             let (retry_delay, breaker_err) =
@@ -816,7 +939,22 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         }
     }
 
-    fn acquire_slot(&self, bucket_key: &BucketKey) -> Result<(), ClientError> {
+    fn release_unused_bucket_slot(&self, bucket_key: &GovernedKey) {
+        if let Ok(mut guard) = self.state.lock() {
+            let bucket_id = resolve_bucket_id(&guard.route_hashes, bucket_key);
+            if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
+                if let Some(rem) = bucket.remaining {
+                    let restored = rem.saturating_add(1);
+                    bucket.remaining = Some(match bucket.limit {
+                        Some(limit) => restored.min(limit),
+                        None => restored,
+                    });
+                }
+            }
+        }
+    }
+
+    fn acquire_slot(&self, bucket_key: &GovernedKey) -> Result<bool, ClientError> {
         loop {
             let wait = {
                 let now = self.clock.now();
@@ -831,7 +969,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                 let mut wait_needed = Duration::ZERO;
 
                 // Check per-bot global sliding window and any global 429 block.
-                if let Some(global) = guard.global_quotas.get_mut(&bucket_key.bot_app_id) {
+                if let Some(global) = guard.global_quotas.get_mut(&bucket_key.owner) {
                     while let Some(&oldest) = global.recent_requests.front() {
                         if now.saturating_duration_since(oldest) >= self.config.global_window {
                             global.recent_requests.pop_front();
@@ -858,7 +996,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                     }
                 }
 
-                // Check per-(bot_app_id, route, major_param) or aliased hash bucket.
+                // Check per-(owner, route, major_param) or aliased hash bucket.
                 let bucket_id = resolve_bucket_id(&guard.route_hashes, bucket_key);
                 if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
                     if let Some(reset_at) = bucket.reset_at {
@@ -868,16 +1006,29 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                         } else if bucket.remaining == Some(0) {
                             wait_needed = wait_needed.max(reset_at.saturating_duration_since(now));
                         }
+                    } else if bucket.remaining == Some(0) {
+                        // A concurrent in-flight caller reserved the last slot of a freshly-reset
+                        // window and has not yet recorded response headers.
+                        wait_needed = wait_needed.max(Duration::from_millis(25));
                     }
                 }
 
                 if wait_needed.is_zero() {
+                    let mut reserved_bucket = false;
+                    if let Some(bucket) = guard.buckets.get_mut(&bucket_id) {
+                        if let Some(rem) = bucket.remaining {
+                            if rem > 0 {
+                                bucket.remaining = Some(rem - 1);
+                                reserved_bucket = true;
+                            }
+                        }
+                    }
                     let global = guard
                         .global_quotas
-                        .entry(bucket_key.bot_app_id.clone())
+                        .entry(bucket_key.owner.clone())
                         .or_default();
                     global.recent_requests.push_back(now);
-                    return Ok(());
+                    return Ok(reserved_bucket);
                 }
                 wait_needed
             };
@@ -888,7 +1039,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
 
     fn record_response(
         &self,
-        bucket_key: &BucketKey,
+        bucket_key: &GovernedKey,
         response: &HttpResponse,
         now: Instant,
     ) -> Result<(Option<Duration>, Option<ClientError>), ClientError> {
@@ -904,7 +1055,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             .filter(|h| !h.is_empty())
         {
             let hash_id = BucketId::Hash {
-                bot_app_id: bucket_key.bot_app_id.clone(),
+                owner: bucket_key.owner.clone(),
                 bucket_hash: hash.to_string(),
                 major_param: bucket_key.major_param.clone(),
             };
@@ -937,6 +1088,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             }
         }
 
+        let shared_429 = is_shared_rate_limit(response);
         let mut retry_delay = None;
         if response.status == 429 {
             let parsed_body = parse_rate_limit_body(&response.body);
@@ -961,7 +1113,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                         if is_global {
                             let global = guard
                                 .global_quotas
-                                .entry(bucket_key.bot_app_id.clone())
+                                .entry(bucket_key.owner.clone())
                                 .or_default();
                             global.blocked_until = max_instant(global.blocked_until, until);
                         } else {
@@ -972,11 +1124,12 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
                         retry_delay = Some(dur);
                     }
                     Err(err) => {
-                        // Still count the 429 toward host-IP invalid requests before returning error.
-                        if let Err(breaker_err) =
-                            guard.invalid_breaker.record_invalid(now, &self.config)
-                        {
-                            return Ok((None, Some(breaker_err)));
+                        if !shared_429 {
+                            if let Err(breaker_err) =
+                                guard.invalid_breaker.record_invalid(now, &self.config)
+                            {
+                                return Ok((None, Some(breaker_err)));
+                            }
                         }
                         return Err(err);
                     }
@@ -984,7 +1137,7 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
             }
         }
 
-        let breaker_err = if is_invalid_status(response.status) {
+        let breaker_err = if is_invalid_status(response.status) && !shared_429 {
             guard
                 .invalid_breaker
                 .record_invalid(now, &self.config)
@@ -1622,6 +1775,198 @@ mod tests {
         let snap = client.snapshot().map_err(|e| e.to_string())?;
         assert_eq!(snap.invalid_requests_in_window, 1);
         assert!(!snap.circuit_breaker_open);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_scope_429_does_not_increment_invalid_request_breaker() -> Result<(), String> {
+        let sf = |raw: &str| Snowflake::parse(raw).map_err(|e| e.to_string());
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        transport.push_response(
+            429,
+            vec![
+                ("retry-after", "0.2"),
+                ("x-ratelimit-scope", "shared"),
+            ],
+            r#"{"retry_after":0.2,"global":false}"#,
+        );
+        transport.push_response(200, vec![], "{}");
+
+        let config = GovernorConfig {
+            invalid_request_trip_threshold: 1,
+            ..GovernorConfig::default()
+        };
+        let client =
+            DiscordRestClient::new(transport, clock.clone(), config).map_err(|e| e.to_string())?;
+        let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let req = simple_request(
+            "GET /channels/{channel_id}/messages",
+            &format!("/channels/{CHAN_1}/messages"),
+            MajorParam::Channel(sf(CHAN_1)?),
+            Some(GUILD_A),
+            epoch,
+        )?;
+
+        let resp = client
+            .execute_authorized(lease, &req)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resp.status, 200);
+        let snap = client.snapshot().map_err(|e| e.to_string())?;
+        assert_eq!(snap.invalid_requests_in_window, 0);
+        assert!(!snap.circuit_breaker_open);
+        Ok(())
+    }
+
+    #[test]
+    fn acquire_slot_reserves_remaining_capacity_for_concurrent_callers() -> Result<(), String> {
+        let sf = |raw: &str| Snowflake::parse(raw).map_err(|e| e.to_string());
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        // Prime bucket with remaining=1 and reset_after=1.0s (1150ms with jitter).
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-limit", "5"),
+                ("x-ratelimit-remaining", "1"),
+                ("x-ratelimit-reset-after", "1.0"),
+            ],
+            "{}",
+        );
+        let client = DiscordRestClient::new(transport, clock.clone(), GovernorConfig::default())
+            .map_err(|e| e.to_string())?;
+        let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let req = simple_request(
+            "GET /channels/{channel_id}/messages",
+            &format!("/channels/{CHAN_1}/messages"),
+            MajorParam::Channel(sf(CHAN_1)?),
+            Some(GUILD_A),
+            epoch,
+        )?;
+        assert_eq!(
+            client
+                .execute_authorized(lease, &req)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+
+        let key: GovernedKey = BucketKey::new(
+            sf(APP_A)?,
+            "GET /channels/{channel_id}/messages",
+            &MajorParam::Channel(sf(CHAN_1)?),
+        )
+        .into();
+
+        // First acquire_slot consumes remaining 1 -> 0 without sleeping.
+        assert!(client.acquire_slot(&key).map_err(|e| e.to_string())?);
+        assert!(clock.sleeps().is_empty());
+
+        // Second acquire_slot observes remaining == 0 and sleeps until reset_at before proceeding.
+        assert!(client.acquire_slot(&key).map_err(|e| e.to_string())?);
+        assert_eq!(clock.sleeps(), vec![Duration::from_millis(1150)]);
+        Ok(())
+    }
+
+    #[test]
+    fn enrollment_probe_honors_rate_limit_headers_and_path_base_url_validation()
+    -> Result<(), String> {
+        // Invalid base_url rejected at construction.
+        let bad_cfg = GovernorConfig {
+            base_url: "ftp://discord.com/api/v10".to_string(),
+            ..GovernorConfig::default()
+        };
+        assert!(matches!(
+            DiscordRestClient::new(MockTransport::default(), FakeClock::new(), bad_cfg),
+            Err(ClientError::InvalidConfig(_))
+        ));
+
+        // Path validation rejects spaces, scheme-relative //, and percent-encoded traversals.
+        for bad in [
+            "/users/@me foo",
+            "//evil.example/users/@me",
+            "/channels/%2e%2e/messages",
+            "/channels/123%2F456",
+            "/channels/123%5C456",
+        ] {
+            assert!(
+                matches!(validate_api_path(bad), Err(ClientError::InvalidPath { .. })),
+                "expected InvalidPath for '{bad}'"
+            );
+        }
+
+        // Enrollment probe respects x-ratelimit-remaining: 0 on 200 responses.
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-limit", "1"),
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", "0.5"),
+            ],
+            "{}",
+        );
+        transport.push_response(200, vec![], "{}");
+        let client = DiscordRestClient::new(transport, clock.clone(), GovernorConfig::default())
+            .map_err(|e| e.to_string())?;
+        let tok = Zeroizing::new(CANARY_TOKEN.to_string());
+
+        assert_eq!(
+            client
+                .execute_enrollment_probe("/applications/@me", &tok)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(
+            client
+                .execute_enrollment_probe("/applications/@me", &tok)
+                .map_err(|e| e.to_string())?
+                .status,
+            200
+        );
+        assert_eq!(clock.sleeps(), vec![Duration::from_millis(650)]);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_expired_buckets_removes_only_expired_channel_buckets() -> Result<(), String> {
+        let sf = |raw: &str| Snowflake::parse(raw).map_err(|e| e.to_string());
+        let clock = FakeClock::new();
+        let transport = MockTransport::default();
+        transport.push_response(
+            200,
+            vec![
+                ("x-ratelimit-limit", "5"),
+                ("x-ratelimit-remaining", "4"),
+                ("x-ratelimit-reset-after", "0.5"),
+            ],
+            "{}",
+        );
+        let client = DiscordRestClient::new(transport, clock.clone(), GovernorConfig::default())
+            .map_err(|e| e.to_string())?;
+        let (mgr, epoch) = open_test_lease(GUILD_A, APP_A)?;
+        let lease = mgr.active_lease().map_err(|e| e.to_string())?;
+        let req = simple_request(
+            "GET /channels/{channel_id}/messages",
+            &format!("/channels/{CHAN_1}/messages"),
+            MajorParam::Channel(sf(CHAN_1)?),
+            Some(GUILD_A),
+            epoch,
+        )?;
+        let _ = client
+            .execute_authorized(lease, &req)
+            .map_err(|e| e.to_string())?;
+
+        // Not yet expired.
+        assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 0);
+        // Advance past 650ms reset_at.
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(client.prune_expired_buckets().map_err(|e| e.to_string())?, 1);
+        assert_eq!(client.snapshot().map_err(|e| e.to_string())?.tracked_buckets, 0);
         Ok(())
     }
 }

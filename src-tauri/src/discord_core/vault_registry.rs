@@ -18,7 +18,8 @@ use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -215,7 +216,7 @@ pub enum VaultError {
     #[error("invalid harvest_folder_name '{folder}' for guild_id '{guild_id}'")]
     InvalidHarvestFolder { folder: String, guild_id: String },
 
-    #[error("invalid {field}: path must be non-empty and contain no NUL bytes")]
+    #[error("invalid {field}: path must be absolute, non-empty, and contain no '..' or NUL bytes")]
     InvalidDirectory { field: &'static str },
 
     #[error("bot token must not be empty")]
@@ -278,13 +279,16 @@ pub enum VaultError {
     },
 
     #[error(
-        "keyring secret updated for context '{context_id}' (guild '{guild_id}'), but vaults.json metadata write failed: {index_error}"
+        "keyring secret updated for context '{context_id}' (guild '{guild_id}'), but vaults.json metadata write failed (previous keyring secret restored): {index_error}"
     )]
     RotateIndexWriteFailed {
         context_id: String,
         guild_id: String,
         index_error: String,
     },
+
+    #[error("vault registry internal lock poisoned")]
+    LockPoisoned,
 }
 
 /// Converts a Discord guild display name into a filesystem-safe lowercase slug.
@@ -335,9 +339,13 @@ fn validate_context_id(context_id: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-fn validate_dir_path(field: &'static str, path: &Path) -> Result<(), VaultError> {
+pub(crate) fn validate_dir_path(field: &'static str, path: &Path) -> Result<(), VaultError> {
     let raw = path.as_os_str().to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
         return Err(VaultError::InvalidDirectory { field });
     }
     Ok(())
@@ -581,6 +589,7 @@ fn sync_parent_dir(_dir: &Path) {}
 pub struct VaultRegistry<K: KeyringStore, I: IndexStore = FileIndexStore> {
     keyring: K,
     index_store: I,
+    io_lock: Mutex<()>,
 }
 
 impl<K: KeyringStore> VaultRegistry<K, FileIndexStore> {
@@ -589,6 +598,7 @@ impl<K: KeyringStore> VaultRegistry<K, FileIndexStore> {
         Self {
             keyring,
             index_store: FileIndexStore::new(config_dir),
+            io_lock: Mutex::new(()),
         }
     }
 
@@ -604,6 +614,7 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         Self {
             keyring,
             index_store,
+            io_lock: Mutex::new(()),
         }
     }
 
@@ -614,11 +625,13 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
 
     /// Lists all enrolled server vaults without touching the OS Keyring or writing to disk.
     pub fn list_vaults(&self) -> Result<Vec<ServerVault>, VaultError> {
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         Ok(self.index_store.load()?.vaults)
     }
 
     /// Looks up a single enrolled vault by `context_id`.
     pub fn get_vault(&self, context_id: &str) -> Result<ServerVault, VaultError> {
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let index = self.index_store.load()?;
         index
             .vaults
@@ -631,6 +644,7 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
 
     /// Looks up an enrolled vault by its unique `guild_id`.
     pub fn find_by_guild_id(&self, guild_id: &Snowflake) -> Result<Option<ServerVault>, VaultError> {
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let index = self.index_store.load()?;
         Ok(index.vaults.into_iter().find(|v| &v.guild_id == guild_id))
     }
@@ -647,6 +661,7 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         validate_dir_path("harvest_base_dir", &req.harvest_base_dir)?;
         validate_dir_path("audit_export_dir", &req.audit_export_dir)?;
 
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let mut index = self.index_store.load()?;
         if let Some(existing) = index.vaults.iter().find(|v| v.guild_id == req.guild_id) {
             return Err(VaultError::DuplicateGuild {
@@ -711,6 +726,7 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
     /// performs a best-effort update marking `credential_status = CredentialMissing` and returns
     /// `VaultError::ForgetIndexWriteFailed` (zero secrets remain in the Keyring).
     pub fn forget_vault(&self, context_id: &str) -> Result<ServerVault, VaultError> {
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let index = self.index_store.load()?;
         let pos = index
             .vaults
@@ -757,6 +773,7 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
             return Err(VaultError::EmptyToken);
         }
 
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
         let mut index = self.index_store.load()?;
         let vault = index
             .vaults
@@ -775,6 +792,13 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         }
 
         let account = keyring_account(&vault.context_id);
+        // Snapshot the prior secret so we can restore it if vaults.json persistence fails.
+        let previous_secret = match self.keyring.get_secret(&account) {
+            Ok(secret) => Some(secret),
+            Err(KeyringError::NoEntry) => None,
+            Err(err) => return Err(VaultError::Keyring(err)),
+        };
+
         // Step 1: Update Keyring slot in place.
         self.keyring
             .set_secret(&account, req.new_bot_token.as_str())?;
@@ -786,6 +810,14 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         let updated = vault.clone();
 
         if let Err(err) = self.index_store.save(&index) {
+            match previous_secret {
+                Some(prev) => {
+                    let _ = self.keyring.set_secret(&account, prev.as_str());
+                }
+                None => {
+                    let _ = self.keyring.delete_secret(&account);
+                }
+            }
             return Err(VaultError::RotateIndexWriteFailed {
                 context_id: updated.context_id,
                 guild_id: updated.guild_id.to_string(),
@@ -801,7 +833,15 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         &self,
         context_id: &str,
     ) -> Result<(ServerVault, Zeroizing<String>), VaultError> {
-        let vault = self.get_vault(context_id)?;
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let index = self.index_store.load()?;
+        let vault = index
+            .vaults
+            .into_iter()
+            .find(|v| v.context_id == context_id)
+            .ok_or_else(|| VaultError::NotFound {
+                context_id: context_id.to_string(),
+            })?;
         let account = keyring_account(&vault.context_id);
         match self.keyring.get_secret(&account) {
             Ok(secret) => Ok((vault, secret)),
@@ -1364,8 +1404,8 @@ mod tests {
                 guild_name: "Bad".to_string(),
                 bot_app_id: Snowflake::parse(APP_A)?,
                 harvest_folder_name: format!("../escape_{GUILD_B}"),
-                harvest_base_dir: PathBuf::from("C:/tmp/media"),
-                audit_export_dir: PathBuf::from("C:/tmp/audits"),
+                harvest_base_dir: std::env::temp_dir().join("media"),
+                audit_export_dir: std::env::temp_dir().join("audits"),
                 credential_status: CredentialStatus::Present,
                 enrolled_at_unix_ms: 1,
                 token_rotated_at_unix_ms: 1,
@@ -1406,6 +1446,107 @@ mod tests {
                 guild_id: GUILD_A.to_string(),
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rotate_token_restores_previous_keyring_secret_on_index_save_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new("rotate-rollback")?;
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let registry = VaultRegistry::with_stores(
+            MockKeyring::new(state.clone()),
+            FaultInjectingIndexStore::new(tmp.path().to_path_buf(), state.clone()),
+        );
+
+        registry.enroll_vault(sample_enroll(
+            "ctx-rot",
+            GUILD_A,
+            "Rotate Rollback",
+            tmp.path(),
+            CANARY_TOKEN,
+        )?)?;
+
+        {
+            let mut st = state.lock().map_err(|e| e.to_string())?;
+            st.fail_save_count = 1;
+        }
+
+        let err = registry.rotate_token(RotateTokenRequest {
+            context_id: "ctx-rot".to_string(),
+            expected_guild_id: Snowflake::parse(GUILD_A)?,
+            bot_app_id: Snowflake::parse(APP_B)?,
+            new_bot_token: Zeroizing::new("NEW_TOKEN.BBBBBB.cccccc999999".to_string()),
+            now_unix_ms: 1_700_000_009_000,
+        });
+        assert!(matches!(err, Err(VaultError::RotateIndexWriteFailed { .. })));
+
+        // Both vaults.json bot_app_id and Keyring secret must match the original APP_A / CANARY_TOKEN.
+        let (vault, secret) = registry.read_secret_for_vault("ctx-rot")?;
+        assert_eq!(vault.bot_app_id.as_str(), APP_A);
+        assert_eq!(secret.as_str(), CANARY_TOKEN);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_dir_path_rejects_relative_and_parent_traversal_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(matches!(
+            validate_dir_path("harvest_base_dir", Path::new("relative/media")),
+            Err(VaultError::InvalidDirectory {
+                field: "harvest_base_dir"
+            })
+        ));
+        let traversal = std::env::temp_dir().join("safe").join("..").join("escape");
+        assert!(matches!(
+            validate_dir_path("audit_export_dir", &traversal),
+            Err(VaultError::InvalidDirectory {
+                field: "audit_export_dir"
+            })
+        ));
+        assert!(validate_dir_path("harvest_base_dir", &std::env::temp_dir().join("ok")).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_enroll_for_same_guild_leaves_zero_orphan_keyring_secrets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new("concurrent-enroll")?;
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let registry = Arc::new(VaultRegistry::with_stores(
+            MockKeyring::new(state.clone()),
+            FaultInjectingIndexStore::new(tmp.path().to_path_buf(), state.clone()),
+        ));
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let reg = Arc::clone(&registry);
+            let dir = tmp.path().to_path_buf();
+            handles.push(std::thread::spawn(move || {
+                reg.enroll_vault(EnrollVaultRequest {
+                    context_id: None,
+                    guild_id: Snowflake::parse(GUILD_A).ok()?,
+                    guild_name: format!("Race {i}"),
+                    bot_app_id: Snowflake::parse(APP_A).ok()?,
+                    harvest_base_dir: dir.join("media"),
+                    audit_export_dir: dir.join("audit"),
+                    bot_token: Zeroizing::new(format!("TOKEN_{i}.BBBBBB.cccccc999999")),
+                    now_unix_ms: 1_700_000_000_000 + i,
+                })
+                .ok()
+            }));
+        }
+
+        let mut successes = 0usize;
+        for h in handles {
+            if h.join().map_err(|_| "thread panicked")?.is_some() {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 1);
+        assert_eq!(registry.list_vaults()?.len(), 1);
+        let st = state.lock().map_err(|e| e.to_string())?;
+        assert_eq!(st.secrets.len(), 1);
         Ok(())
     }
 }
