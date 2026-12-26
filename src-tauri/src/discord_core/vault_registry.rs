@@ -829,6 +829,34 @@ impl<K: KeyringStore, I: IndexStore> VaultRegistry<K, I> {
         Ok(updated)
     }
 
+    /// Updates mutable archive/export parent directories for an enrolled vault while keeping
+    /// `context_id`, `guild_id`, and `harvest_folder_name` strictly immutable.
+    pub fn update_folders(
+        &self,
+        context_id: &str,
+        harvest_base_dir: PathBuf,
+        audit_export_dir: PathBuf,
+    ) -> Result<ServerVault, VaultError> {
+        validate_dir_path("harvest_base_dir", &harvest_base_dir)?;
+        validate_dir_path("audit_export_dir", &audit_export_dir)?;
+
+        let _guard = self.io_lock.lock().map_err(|_| VaultError::LockPoisoned)?;
+        let mut index = self.index_store.load()?;
+        let vault = index
+            .vaults
+            .iter_mut()
+            .find(|v| v.context_id == context_id)
+            .ok_or_else(|| VaultError::NotFound {
+                context_id: context_id.to_string(),
+            })?;
+
+        vault.harvest_base_dir = harvest_base_dir;
+        vault.audit_export_dir = audit_export_dir;
+        let updated = vault.clone();
+        self.index_store.save(&index)?;
+        Ok(updated)
+    }
+
     /// Reads the secret for an enrolled vault into a `Zeroizing<String>` buffer.
     pub fn read_secret_for_vault(
         &self,

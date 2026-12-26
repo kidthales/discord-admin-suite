@@ -1,7 +1,48 @@
-export interface AppInfo {
-  name: string;
-  version: string;
-}
+import {
+  clearEnrollmentCandidate,
+  confirmEnrollmentGuild,
+  forgetVault,
+  listVaults,
+  normalizeIpcError,
+  openVaultLease,
+  probeKeyring,
+  recheckEnrollmentIntent,
+  refreshEnrollmentGuilds,
+  rotateVaultToken,
+  updateVaultFolders,
+  validateTokenShape,
+  verifyEnrollmentCandidate,
+  type AppInfo,
+  type EnrollmentCandidateSnapshot,
+  type IpcError,
+  type LeaseSnapshot,
+  type ServerVault,
+} from "./ipc";
+
+export type { AppInfo } from "./ipc";
+
+export type EnrollmentDoor = "choose" | "create_bot" | "paste_token";
+export type EnrollmentStep = "guide" | "token" | "confirm";
+
+export type MaintenanceModalState =
+  | { kind: "none" }
+  | { kind: "rotate"; contextId: string; guildName: string; guildId: string }
+  | {
+      kind: "folders";
+      contextId: string;
+      guildName: string;
+      guildId: string;
+      harvestFolderName: string;
+      harvestBaseDir: string;
+      auditExportDir: string;
+    }
+  | {
+      kind: "forget";
+      contextId: string;
+      guildName: string;
+      guildId: string;
+      harvestFolderName: string;
+    };
 
 const DEFAULT_APP_NAME = "Discord Admin Suite";
 const DEFAULT_APP_VERSION = "0.1.0";
@@ -11,19 +52,439 @@ class StudioState {
   appVersion = $state(DEFAULT_APP_VERSION);
   activeView = $state<"hallway" | "workbench">("hallway");
 
+  vaults = $state<ServerVault[]>([]);
+  vaultsLoaded = $state(false);
+  activeLease = $state<LeaseSnapshot | null>(null);
+  hallwayBusy = $state(false);
+  hallwayError = $state<IpcError | null>(null);
+  hallwayNotice = $state<string | null>(null);
+
+  keyringStatus = $state<"unknown" | "available" | "unavailable">("unknown");
+  keyringError = $state<string | null>(null);
+  keyringTesting = $state(false);
+
+  // Ephemeral UI-only map for vaults that failed reachability with `access_lost`.
+  accessLostIds = $state<Record<string, string>>({});
+
+  // Repeatable 2-door `+ Add Server` wizard state (zero secret persistence).
+  wizardOpen = $state(false);
+  wizardDoor = $state<EnrollmentDoor>("choose");
+  wizardStep = $state<EnrollmentStep>("guide");
+  wizardBusy = $state(false);
+  wizardError = $state<IpcError | null>(null);
+  candidate = $state<EnrollmentCandidateSnapshot | null>(null);
+  selectedGuildId = $state("");
+
+  // Per-vault maintenance modal state.
+  maintenance = $state<MaintenanceModalState>({ kind: "none" });
+  maintenanceBusy = $state(false);
+  maintenanceError = $state<IpcError | null>(null);
+
   statusLabel = $derived(
     this.activeView === "hallway" ? "Vault Hallway" : "Workbench"
   );
+
+  hasUnavailableKeyring = $derived(this.keyringStatus === "unavailable");
 
   setAppInfo(info: AppInfo): void {
     this.appName = info.name;
     this.appVersion = info.version;
   }
 
+  private handlePossibleKeyringError(err: IpcError): void {
+    if (err.code === "keyring_unavailable") {
+      this.keyringStatus = "unavailable";
+      this.keyringError = err.message;
+    }
+  }
+
+  /**
+   * Zero-secret cold boot: invokes ONLY `list_vaults` (0 OS Keyring reads / 0 network calls).
+   */
+  async loadVaults(): Promise<void> {
+    this.hallwayBusy = true;
+    this.hallwayError = null;
+    try {
+      this.vaults = await listVaults();
+      this.vaultsLoaded = true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.hallwayError = ipcErr;
+    } finally {
+      this.hallwayBusy = false;
+    }
+  }
+
+  async retestKeyring(): Promise<boolean> {
+    this.keyringTesting = true;
+    this.keyringError = null;
+    try {
+      await probeKeyring();
+      this.keyringStatus = "available";
+      this.hallwayNotice = "OS credential store is available.";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.keyringStatus = "unavailable";
+      this.keyringError = ipcErr.message;
+      return false;
+    } finally {
+      this.keyringTesting = false;
+    }
+  }
+
+  async openSafe(contextId: string): Promise<boolean> {
+    this.hallwayBusy = true;
+    this.hallwayError = null;
+    this.hallwayNotice = null;
+    try {
+      const lease = await openVaultLease(contextId);
+      this.activeLease = lease;
+      const nextLost = { ...this.accessLostIds };
+      delete nextLost[contextId];
+      this.accessLostIds = nextLost;
+      this.activeView = "workbench";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      if (ipcErr.code === "access_lost") {
+        this.accessLostIds = {
+          ...this.accessLostIds,
+          [contextId]: ipcErr.message,
+        };
+      } else if (ipcErr.code === "credential_missing") {
+        this.vaults = this.vaults.map((v) =>
+          v.context_id === contextId
+            ? { ...v, credential_status: "credential_missing" }
+            : v
+        );
+      }
+      this.hallwayError = ipcErr;
+      return false;
+    } finally {
+      this.hallwayBusy = false;
+    }
+  }
+
+  // ---- Enrollment Wizard ----
+
+  openAddServerWizard(): void {
+    this.wizardOpen = true;
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardBusy = false;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    this.hallwayNotice = null;
+  }
+
+  selectWizardDoor(door: Exclude<EnrollmentDoor, "choose">): void {
+    this.wizardDoor = door;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    this.wizardStep = door === "create_bot" ? "guide" : "token";
+  }
+
+  advanceToTokenStep(): void {
+    this.wizardError = null;
+    this.wizardStep = "token";
+  }
+
+  backToDoorChoice(): void {
+    void this.clearStagedCandidate();
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+  }
+
+  async closeAddServerWizard(): Promise<void> {
+    this.wizardOpen = false;
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardBusy = false;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    await this.clearStagedCandidate();
+  }
+
+  private async clearStagedCandidate(): Promise<void> {
+    try {
+      await clearEnrollmentCandidate();
+    } catch {
+      // Best-effort zeroization cleanup on dialog dismiss.
+    }
+  }
+
+  private applyCandidateSnapshot(snapshot: EnrollmentCandidateSnapshot): void {
+    this.candidate = snapshot;
+    if (snapshot.gate.state === "ready_single_guild") {
+      this.selectedGuildId = snapshot.gate.guild.guild_id;
+    } else if (snapshot.gate.state === "select_guild") {
+      const firstAvailable = snapshot.gate.choices.find(
+        (c) => c.existing_context_id === null
+      );
+      this.selectedGuildId = firstAvailable
+        ? firstAvailable.guild.guild_id
+        : "";
+    } else {
+      this.selectedGuildId = "";
+    }
+  }
+
+  async verifyToken(rawToken: string): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      await validateTokenShape(rawToken);
+      const snapshot = await verifyEnrollmentCandidate(rawToken);
+      this.applyCandidateSnapshot(snapshot);
+      this.wizardStep = "confirm";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async recheckIntent(): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      const snapshot = await recheckEnrollmentIntent();
+      this.applyCandidateSnapshot(snapshot);
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      if (ipcErr.code === "unauthorized" || ipcErr.code === "no_enrollment_candidate") {
+        this.candidate = null;
+        this.wizardStep = "token";
+      }
+      this.wizardError = ipcErr;
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async refreshGuilds(): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      const snapshot = await refreshEnrollmentGuilds();
+      this.applyCandidateSnapshot(snapshot);
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      if (ipcErr.code === "unauthorized" || ipcErr.code === "no_enrollment_candidate") {
+        this.candidate = null;
+        this.wizardStep = "token";
+      }
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async confirmEnrollment(
+    guildId: string,
+    harvestBaseDir: string,
+    auditExportDir: string
+  ): Promise<boolean> {
+    this.wizardBusy = true;
+    this.wizardError = null;
+    try {
+      const vault = await confirmEnrollmentGuild(
+        guildId,
+        harvestBaseDir.trim(),
+        auditExportDir.trim()
+      );
+      this.vaults = [...this.vaults, vault];
+      this.hallwayNotice = `Enrolled "${vault.guild_name}" (•${vault.guild_id.slice(-4)}).`;
+      this.wizardOpen = false;
+      this.wizardDoor = "choose";
+      this.wizardStep = "guide";
+      this.candidate = null;
+      this.selectedGuildId = "";
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.wizardError = ipcErr;
+      return false;
+    } finally {
+      this.wizardBusy = false;
+    }
+  }
+
+  async steerDuplicateToRotate(existingContextId: string): Promise<void> {
+    const existing = this.vaults.find((v) => v.context_id === existingContextId);
+    await this.closeAddServerWizard();
+    if (existing) {
+      this.openRotateModal(existing);
+    } else {
+      this.hallwayError = {
+        code: "vault_not_found",
+        message: "Enrolled vault not found in current hallway index.",
+      };
+    }
+  }
+
+  // ---- Maintenance Modals ----
+
+  openRotateModal(vault: ServerVault): void {
+    this.maintenanceError = null;
+    this.maintenance = {
+      kind: "rotate",
+      contextId: vault.context_id,
+      guildName: vault.guild_name,
+      guildId: vault.guild_id,
+    };
+  }
+
+  openFoldersModal(vault: ServerVault): void {
+    this.maintenanceError = null;
+    this.maintenance = {
+      kind: "folders",
+      contextId: vault.context_id,
+      guildName: vault.guild_name,
+      guildId: vault.guild_id,
+      harvestFolderName: vault.harvest_folder_name,
+      harvestBaseDir: vault.harvest_base_dir,
+      auditExportDir: vault.audit_export_dir,
+    };
+  }
+
+  openForgetModal(vault: ServerVault): void {
+    this.maintenanceError = null;
+    this.maintenance = {
+      kind: "forget",
+      contextId: vault.context_id,
+      guildName: vault.guild_name,
+      guildId: vault.guild_id,
+      harvestFolderName: vault.harvest_folder_name,
+    };
+  }
+
+  closeMaintenanceModal(): void {
+    this.maintenance = { kind: "none" };
+    this.maintenanceBusy = false;
+    this.maintenanceError = null;
+  }
+
+  async submitRotateToken(contextId: string, newToken: string): Promise<boolean> {
+    this.maintenanceBusy = true;
+    this.maintenanceError = null;
+    try {
+      await validateTokenShape(newToken);
+      const updated = await rotateVaultToken(contextId, newToken);
+      this.vaults = this.vaults.map((v) =>
+        v.context_id === updated.context_id ? updated : v
+      );
+      const nextLost = { ...this.accessLostIds };
+      delete nextLost[contextId];
+      this.accessLostIds = nextLost;
+      this.hallwayNotice = `Rotated token for "${updated.guild_name}" (•${updated.guild_id.slice(-4)}).`;
+      this.closeMaintenanceModal();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.maintenanceError = ipcErr;
+      return false;
+    } finally {
+      this.maintenanceBusy = false;
+    }
+  }
+
+  async submitUpdateFolders(
+    contextId: string,
+    harvestBaseDir: string,
+    auditExportDir: string
+  ): Promise<boolean> {
+    this.maintenanceBusy = true;
+    this.maintenanceError = null;
+    try {
+      const updated = await updateVaultFolders(
+        contextId,
+        harvestBaseDir.trim(),
+        auditExportDir.trim()
+      );
+      this.vaults = this.vaults.map((v) =>
+        v.context_id === updated.context_id ? updated : v
+      );
+      this.hallwayNotice = `Updated folders for "${updated.guild_name}".`;
+      this.closeMaintenanceModal();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.maintenanceError = ipcErr;
+      return false;
+    } finally {
+      this.maintenanceBusy = false;
+    }
+  }
+
+  async submitForgetVault(contextId: string): Promise<boolean> {
+    this.maintenanceBusy = true;
+    this.maintenanceError = null;
+    try {
+      const removed = await forgetVault(contextId);
+      this.vaults = this.vaults.filter((v) => v.context_id !== contextId);
+      const nextLost = { ...this.accessLostIds };
+      delete nextLost[contextId];
+      this.accessLostIds = nextLost;
+      this.hallwayNotice = `Forgot "${removed.guild_name}". Existing archive and export files on disk were preserved.`;
+      this.closeMaintenanceModal();
+      return true;
+    } catch (err) {
+      const ipcErr = normalizeIpcError(err);
+      this.handlePossibleKeyringError(ipcErr);
+      this.maintenanceError = ipcErr;
+      return false;
+    } finally {
+      this.maintenanceBusy = false;
+    }
+  }
+
   reset(): void {
     this.appName = DEFAULT_APP_NAME;
     this.appVersion = DEFAULT_APP_VERSION;
     this.activeView = "hallway";
+    this.vaults = [];
+    this.vaultsLoaded = false;
+    this.activeLease = null;
+    this.hallwayBusy = false;
+    this.hallwayError = null;
+    this.hallwayNotice = null;
+    this.keyringStatus = "unknown";
+    this.keyringError = null;
+    this.keyringTesting = false;
+    this.accessLostIds = {};
+    this.wizardOpen = false;
+    this.wizardDoor = "choose";
+    this.wizardStep = "guide";
+    this.wizardBusy = false;
+    this.wizardError = null;
+    this.candidate = null;
+    this.selectedGuildId = "";
+    this.maintenance = { kind: "none" };
+    this.maintenanceBusy = false;
+    this.maintenanceError = null;
   }
 }
 
