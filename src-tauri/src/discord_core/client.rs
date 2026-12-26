@@ -26,6 +26,7 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Base URL for Discord REST API v10.
 pub const DISCORD_API_BASE_URL: &str = "https://discord.com/api/v10";
@@ -554,6 +555,13 @@ pub struct DiscordRestClient<T: HttpTransport, C: Clock = SystemClock> {
     state: Mutex<GovernorState>,
 }
 
+/// Allowlisted pre-lease Discord API v10 endpoints permitted for ephemeral onboarding probes.
+const ALLOWED_ENROLLMENT_PATHS: &[&str] = &[
+    "/users/@me",
+    "/applications/@me",
+    "/users/@me/guilds",
+];
+
 impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
     /// Creates a new governed Discord REST client with custom transport, clock, and config.
     pub fn new(transport: T, clock: C, config: GovernorConfig) -> Result<Self, ClientError> {
@@ -658,6 +666,117 @@ impl<T: HttpTransport, C: Clock> DiscordRestClient<T, C> {
         };
         let bucket_key = BucketKey::new(lease.bot_app_id().clone(), &req.route, &req.major_param);
         self.execute_governed(&bucket_key, &http_request)
+    }
+
+    /// Executes an allowlisted pre-lease onboarding probe (`GET /users/@me`,
+    /// `GET /applications/@me`, or `GET /users/@me/guilds`).
+    ///
+    /// Because no `ContextLease` exists yet during ephemeral enrollment, this method accepts
+    /// a `Zeroizing<String>` bot token solely for the three read-only discovery endpoints while
+    /// still enforcing `validate_api_path`, `429` float-second retry-after backoff, and the
+    /// shared host-IP invalid-request (`401`/`403`/`429`) circuit breaker.
+    pub fn execute_enrollment_probe(
+        &self,
+        path: &str,
+        bot_token: &Zeroizing<String>,
+    ) -> Result<HttpResponse, ClientError> {
+        validate_api_path(path)?;
+        if !ALLOWED_ENROLLMENT_PATHS.contains(&path) {
+            return Err(ClientError::InvalidPath {
+                path: path.to_string(),
+                reason: "endpoint is not allowlisted for pre-lease enrollment probes",
+            });
+        }
+
+        let url = format!("{}{}", self.config.base_url.trim_end_matches('/'), path);
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url,
+            headers: vec![
+                ("Authorization".to_string(), format!("Bot {}", bot_token.as_str())),
+                ("User-Agent".to_string(), DISCORD_USER_AGENT.to_string()),
+            ],
+            body: None,
+        };
+
+        let mut attempts = 0usize;
+        loop {
+            {
+                let now = self.clock.now();
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ClientError::StateLockPoisoned)?;
+                guard.invalid_breaker.check_open(now, &self.config)?;
+            }
+
+            let response = self.transport.execute(&request)?;
+            let now = self.clock.now();
+
+            let (retry_delay, breaker_err) = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ClientError::StateLockPoisoned)?;
+
+                let mut delay = None;
+                if response.status == 429 {
+                    let parsed_body = parse_rate_limit_body(&response.body);
+                    let retry_ms_res = if let Some(raw_header) = response.header("retry-after") {
+                        Some(parse_retry_after_ms(raw_header))
+                    } else if let Some(body_secs) = parsed_body.as_ref().and_then(|b| b.retry_after) {
+                        Some(retry_after_secs_to_ms(body_secs, &body_secs.to_string()))
+                    } else {
+                        response
+                            .header("x-ratelimit-reset-after")
+                            .and_then(|raw| parse_retry_after_ms(raw).ok())
+                            .map(Ok)
+                    };
+
+                    if let Some(res) = retry_ms_res {
+                        match res {
+                            Ok(ms) => delay = Some(Duration::from_millis(ms)),
+                            Err(err) => {
+                                guard.invalid_breaker.record_invalid(now, &self.config)?;
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+
+                let b_err = if is_invalid_status(response.status) {
+                    guard
+                        .invalid_breaker
+                        .record_invalid(now, &self.config)
+                        .err()
+                } else {
+                    None
+                };
+
+                (delay, b_err)
+            };
+
+            if let Some(err) = breaker_err {
+                return Err(err);
+            }
+
+            if response.status != 429 {
+                return Ok(response);
+            }
+
+            attempts += 1;
+            if attempts > self.config.max_retries {
+                return Err(ClientError::RateLimitExhausted {
+                    route: format!("GET {path}"),
+                    attempts,
+                });
+            }
+
+            let delay = retry_delay.ok_or_else(|| ClientError::MissingRetryAfter {
+                route: format!("GET {path}"),
+            })?;
+            self.clock.sleep(delay);
+        }
     }
 
     fn execute_governed(

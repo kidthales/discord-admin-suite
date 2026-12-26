@@ -8,6 +8,8 @@ use serde::Serialize;
 
 pub mod client;
 pub mod lease;
+pub mod onboarding;
+pub mod permissions;
 pub mod vault_registry;
 
 /// Non-sensitive metadata describing the running application core.
