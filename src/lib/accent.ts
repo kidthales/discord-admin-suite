@@ -26,7 +26,7 @@ export function guildAccentColor(guildId: string): string {
     hash = Math.imul(hash, 16777619);
   }
   const index = (hash >>> 0) % TOL_DARK_ACCENTS.length;
-  return TOL_DARK_ACCENTS[index] ?? "#4477BB";
+  return TOL_DARK_ACCENTS[index] ?? "#3366AA";
 }
 
 /**

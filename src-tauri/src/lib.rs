@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
 /// Structured `snake_case` IPC error returned by Tauri command adapters (zero secret material).
@@ -1144,21 +1145,10 @@ fn build_bot_invite_url(bot_app_id: String) -> Result<String, IpcError> {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), IpcError> {
+fn open_external_url(app: AppHandle, url: String) -> Result<(), IpcError> {
     let validated = validate_external_discord_url(&url)?;
-    #[cfg(target_os = "windows")]
-    let spawn_res = std::process::Command::new("explorer")
-        .arg(&validated)
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let spawn_res = std::process::Command::new("open").arg(&validated).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let spawn_res = std::process::Command::new("xdg-open")
-        .arg(&validated)
-        .spawn();
-
-    spawn_res
-        .map(|_| ())
+    app.opener()
+        .open_url(&validated, None::<&str>)
         .map_err(|err| IpcError::new("open_url_failed", format!("failed to open browser: {err}")))
 }
 
@@ -1763,6 +1753,7 @@ async fn export_audit_log(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -2148,8 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn onboarding_rejects_when_active_lease_is_open_and_external_url_allowlist_enforced(
-    ) -> Result<(), String> {
+    fn onboarding_commands_all_reject_when_active_lease_is_open() -> Result<(), String> {
         let registry = VaultRegistry::with_stores(MemKeyring::default(), MemIndex::default());
         let leases = Mutex::new(LeaseManager::new());
         let lease_drain = Condvar::new();
@@ -2186,23 +2176,70 @@ mod tests {
         )
         .map_err(|e| e.message)?;
 
-        let err = verify_enrollment_candidate_inner(
+        let verify_err = verify_enrollment_candidate_inner(
             &registry,
             &leases,
             &candidate_slot,
             &client,
             Zeroizing::new(TOKEN_B.to_string()),
         );
-        assert_eq!(err.err().map(|e| e.code), Some("lease_active"));
+        assert_eq!(verify_err.err().map(|e| e.code), Some("lease_active"));
 
+        let recheck_err =
+            recheck_enrollment_intent_inner(&registry, &leases, &candidate_slot, &client);
+        assert_eq!(recheck_err.err().map(|e| e.code), Some("lease_active"));
+
+        let refresh_err =
+            refresh_enrollment_guilds_inner(&registry, &leases, &candidate_slot, &client);
+        assert_eq!(refresh_err.err().map(|e| e.code), Some("lease_active"));
+
+        let confirm_err = confirm_enrollment_guild_inner(
+            &registry,
+            &leases,
+            &candidate_slot,
+            GUILD_A.to_string(),
+            std::env::temp_dir().join("media"),
+            std::env::temp_dir().join("audit"),
+            2,
+        );
+        assert_eq!(confirm_err.err().map(|e| e.code), Some("lease_active"));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_external_discord_url_enforces_strict_allowlist() {
         assert!(validate_external_discord_url("https://discord.com/developers/applications").is_ok());
         assert!(validate_external_discord_url(
             "https://discord.com/oauth2/authorize?client_id=18446744073709551615&permissions=17180992640&integration_type=0&scope=bot"
-        ).is_ok());
-        assert!(validate_external_discord_url("https://evil.example/phish").is_err());
-        assert!(validate_external_discord_url("javascript:alert(1)").is_err());
-        assert!(validate_external_discord_url("file:///etc/passwd").is_err());
-        Ok(())
+        )
+        .is_ok());
+
+        let rejected = [
+            "",
+            "https://evil.example/phish",
+            "https://discord.com.evil.example/developers/applications",
+            "https://sub.discord.com/developers/applications",
+            "http://discord.com/developers/applications",
+            "https://discord.com@evil.example/developers/applications",
+            "https://user:pass@discord.com/developers/applications",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "https://discord.com/developers/applications#fragment",
+            "https://discord.com/oauth2/authorize?client_id=not-a-snowflake&permissions=17180992640&integration_type=0&scope=bot",
+            "https://discord.com/oauth2/authorize?client_id=18446744073709551615&permissions=admin&integration_type=0&scope=bot",
+            "https://discord.com/oauth2/authorize?client_id=18446744073709551615&permissions=17180992640&integration_type=0&scope=bot&redirect_uri=https://evil.example",
+            "https://discord.com/oauth2/authorize?client_id=18446744073709551615&permissions=17180992640&integration_type=1&scope=bot",
+            "https://discord.com/oauth2/authorize?client_id=18446744073709551615&permissions=17180992640&integration_type=0&scope=identify",
+        ];
+
+        for bad in rejected {
+            assert_eq!(
+                validate_external_discord_url(bad).err().map(|e| e.code),
+                Some("invalid_url"),
+                "expected URL to be rejected: {bad}"
+            );
+        }
     }
 
     #[test]
