@@ -1660,4 +1660,428 @@ mod tests {
         assert!(page.has_more);
         Ok(())
     }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Result<Self, io::Error> {
+            let path = std::env::temp_dir()
+                .join(format!("discord_admin_suite_audit_{label}_{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rejects_foreign_webhook_and_foreign_thread_in_audit_response(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let guild_id = "111111111111114821";
+        let vault = test_vault(guild_id)?;
+        let mut manager = LeaseManager::new();
+        let _snap = manager.open_lease(&vault, Zeroizing::new("tok-test".to_string()))?;
+        let lease = manager.active_lease()?;
+
+        let foreign_webhook_raw: GuildAuditLogResponse = serde_json::from_str(
+            r#"{
+                "audit_log_entries": [],
+                "webhooks": [
+                    { "id": "400000000000000009", "name": "Leak Hook", "guild_id": "999999999999999999" }
+                ]
+            }"#,
+        )?;
+        let wh_err = decode_audit_log_response(
+            lease,
+            &Snowflake::parse(guild_id)?,
+            &foreign_webhook_raw,
+            &[],
+            None,
+            50,
+        );
+        assert_eq!(
+            wh_err,
+            Err(AuditError::Firewall(FirewallViolation::ForeignGuild {
+                active_guild_id: guild_id.to_string(),
+                attempted_guild_id: "999999999999999999".to_string(),
+            }))
+        );
+
+        let foreign_thread_raw: GuildAuditLogResponse = serde_json::from_str(
+            r#"{
+                "audit_log_entries": [],
+                "threads": [
+                    { "id": "500000000000000009", "name": "leak-thread", "guild_id": "888888888888888888" }
+                ]
+            }"#,
+        )?;
+        let th_err = decode_audit_log_response(
+            lease,
+            &Snowflake::parse(guild_id)?,
+            &foreign_thread_raw,
+            &[],
+            None,
+            50,
+        );
+        assert_eq!(
+            th_err,
+            Err(AuditError::Firewall(FirewallViolation::ForeignGuild {
+                active_guild_id: guild_id.to_string(),
+                attempted_guild_id: "888888888888888888".to_string(),
+            }))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_role_fallback_permission_bitmask_and_role_list_diffs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let guild_id = "111111111111114821";
+        let vault = test_vault(guild_id)?;
+        let mut manager = LeaseManager::new();
+        let _snap = manager.open_lease(&vault, Zeroizing::new("tok-test".to_string()))?;
+        let lease = manager.active_lease()?;
+
+        let raw: GuildAuditLogResponse = serde_json::from_str(
+            r#"{
+                "audit_log_entries": [
+                    {
+                        "id": "1323819944404254750",
+                        "action_type": 31,
+                        "user_id": "200000000000000001",
+                        "target_id": "600000000000000001",
+                        "options": { "role_name": "Moderators" },
+                        "changes": [
+                            { "key": "permissions", "old_value": "1024", "new_value": "17180992640" }
+                        ]
+                    },
+                    {
+                        "id": "1323819944404254749",
+                        "action_type": 25,
+                        "user_id": "200000000000000001",
+                        "target_id": "200000000000000002",
+                        "changes": [
+                            { "key": "$add", "new_value": [{ "id": "600000000000000001", "name": "Moderators" }] },
+                            { "key": "$remove", "old_value": [{ "id": "600000000000000002", "name": "Guest" }] }
+                        ]
+                    }
+                ],
+                "users": [
+                    { "id": "200000000000000001", "username": "admin_eve", "global_name": "Eve" },
+                    { "id": "200000000000000002", "username": "member_sam" }
+                ]
+            }"#,
+        )?;
+
+        let page = decode_audit_log_response(
+            lease,
+            &Snowflake::parse(guild_id)?,
+            &raw,
+            &[],
+            None,
+            50,
+        )?;
+        assert_eq!(page.entries.len(), 2);
+
+        let role_entry = &page.entries[0];
+        assert_eq!(role_entry.category, AuditActionCategory::RolesAndPermissions);
+        assert_eq!(
+            role_entry.target.as_ref().map(|t| (t.kind, t.display_name.as_str())),
+            Some((ResolvedEntityKind::Role, "@Moderators"))
+        );
+        assert_eq!(
+            role_entry.changes[0].old_value,
+            AuditDiffValue::PermissionBitmask {
+                raw: "1024".to_string()
+            }
+        );
+        assert_eq!(
+            role_entry.changes[0].new_value,
+            AuditDiffValue::PermissionBitmask {
+                raw: "17180992640".to_string()
+            }
+        );
+
+        let member_entry = &page.entries[1];
+        assert_eq!(member_entry.category, AuditActionCategory::MembersAndBans);
+        assert_eq!(
+            member_entry.changes[0].new_value,
+            AuditDiffValue::List {
+                items: vec!["@Moderators".to_string()]
+            }
+        );
+        assert_eq!(
+            member_entry.changes[1].old_value,
+            AuditDiffValue::List {
+                items: vec!["@Guest".to_string()]
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_page_size_http_error_and_malformed_json(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let guild_id = "111111111111114821";
+        let vault = test_vault(guild_id)?;
+        let mut manager = LeaseManager::new();
+        let snap = manager.open_lease(&vault, Zeroizing::new("tok-test".to_string()))?;
+        let lease = manager.active_lease()?;
+
+        let transport_empty = MockTransport::with_responses(Vec::new());
+        let client_empty = DiscordRestClient::new(
+            transport_empty.clone(),
+            FixedClock(Instant::now()),
+            GovernorConfig::default(),
+        )?;
+
+        for bad_limit in [0u8, 101u8] {
+            let mut q = AuditLogQuery::new(Snowflake::parse(guild_id)?, snap.lease_epoch);
+            q.limit = bad_limit;
+            assert_eq!(
+                fetch_and_decode_audit_log(&client_empty, lease, &q, &[]),
+                Err(AuditError::InvalidPageSize { limit: bad_limit })
+            );
+        }
+        assert!(transport_empty.requests().is_empty());
+
+        let transport_err = MockTransport::with_responses(vec![
+            HttpResponse {
+                status: 403,
+                headers: Vec::new(),
+                body: r#"{"message":"Missing Access"}"#.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: "{not valid json".to_string(),
+            },
+        ]);
+        let client_err = DiscordRestClient::new(
+            transport_err,
+            FixedClock(Instant::now()),
+            GovernorConfig::default(),
+        )?;
+        let query = AuditLogQuery::new(Snowflake::parse(guild_id)?, snap.lease_epoch);
+
+        let err_403 = fetch_and_decode_audit_log(&client_err, lease, &query, &[]);
+        assert!(matches!(err_403, Err(AuditError::HttpStatus { status: 403, .. })));
+
+        let err_json = fetch_and_decode_audit_log(&client_err, lease, &query, &[]);
+        assert!(matches!(err_json, Err(AuditError::InvalidResponse { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn csv_neutralizes_formula_injection_and_escapes_rfc4180() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(sanitize_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(sanitize_csv_cell("+1+1"), "'+1+1");
+        assert_eq!(sanitize_csv_cell("-cmd|' /C calc'!A0"), "'-cmd|' /C calc'!A0");
+        assert_eq!(sanitize_csv_cell("@SUM(1,2)"), "'@SUM(1,2)");
+        assert_eq!(sanitize_csv_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(sanitize_csv_cell("\r=1+1"), "'\r=1+1");
+        assert_eq!(sanitize_csv_cell("  =HYPERLINK(\"http://x\")"), "'  =HYPERLINK(\"http://x\")");
+        assert_eq!(sanitize_csv_cell("normal text"), "normal text");
+
+        assert_eq!(escape_csv_field("a,b"), "\"a,b\"");
+        assert_eq!(escape_csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(escape_csv_field("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(escape_csv_field("=cmd,\"x\""), "\"'=cmd,\"\"x\"\"\"");
+
+        let guild_id = Snowflake::parse("111111111111114821")?;
+        let envelope = AuditExportEnvelope {
+            schema_version: AUDIT_EXPORT_SCHEMA_VERSION,
+            exported_at: "2026-12-26T12:00:00Z".to_string(),
+            context_id: "ctx-alpha".to_string(),
+            guild_id: guild_id.clone(),
+            guild_name: "Alpha, \"Ops\" Guild".to_string(),
+            bot_app_id: Snowflake::parse("900000000000000001")?,
+            filters: AuditExportFilters::default(),
+            entries: vec![DecodedAuditEntry {
+                id: Snowflake::parse("1323819944404254720")?,
+                guild_id,
+                timestamp_ms: 1_735_689_600_000,
+                action_type: 72,
+                action_label: "Message Deleted".to_string(),
+                category: AuditActionCategory::MessagesAndPins,
+                actor: Some(ResolvedEntity {
+                    id: Some("200000000000000001".to_string()),
+                    kind: ResolvedEntityKind::User,
+                    display_name: "=evil_actor".to_string(),
+                    is_bot: false,
+                }),
+                target: None,
+                channel: None,
+                summary: "deleted message".to_string(),
+                reason: Some("@cmd, \"reason\"\nline2".to_string()),
+                message_id: None,
+                count: Some(1),
+                changes: Vec::new(),
+            }],
+        };
+
+        let csv = render_audit_export_csv(&envelope);
+        assert!(csv.starts_with("guild_id,guild_name,entry_id,"));
+        assert!(csv.ends_with("\r\n"));
+        assert!(csv.contains("\"Alpha, \"\"Ops\"\" Guild\""));
+        assert!(csv.contains("'=evil_actor"));
+        assert!(csv.contains("\"'@cmd, \"\"reason\"\"\nline2\""));
+        Ok(())
+    }
+
+    #[test]
+    fn export_audit_log_writes_provenance_json_and_csv_and_rejects_violations(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TestTempDir::new("export")?;
+        let guild_id = "111111111111114821";
+        let mut vault = test_vault(guild_id)?;
+        vault.audit_export_dir = tmp.path().clone();
+
+        let mut manager = LeaseManager::new();
+        let snap = manager.open_lease(&vault, Zeroizing::new("tok-test".to_string()))?;
+        let lease = manager.active_lease()?;
+
+        let entry = DecodedAuditEntry {
+            id: Snowflake::parse("1323819944404254720")?,
+            guild_id: Snowflake::parse(guild_id)?,
+            timestamp_ms: 1_735_689_600_000,
+            action_type: 22,
+            action_label: "Member Banned".to_string(),
+            category: AuditActionCategory::MembersAndBans,
+            actor: Some(ResolvedEntity {
+                id: Some("200000000000000001".to_string()),
+                kind: ResolvedEntityKind::User,
+                display_name: "Alice".to_string(),
+                is_bot: false,
+            }),
+            target: None,
+            channel: None,
+            summary: "Alice banned target".to_string(),
+            reason: Some("+injected_reason".to_string()),
+            message_id: None,
+            count: None,
+            changes: Vec::new(),
+        };
+
+        let now_ms = 1_735_689_600_000u64;
+        let json_receipt = export_audit_log(
+            lease,
+            &vault,
+            snap.lease_epoch,
+            AuditExportFormat::Json,
+            AuditExportFilters {
+                user_id: Some(Snowflake::parse("200000000000000001")?),
+                category: Some(AuditActionCategory::MembersAndBans),
+                ..AuditExportFilters::default()
+            },
+            std::slice::from_ref(&entry),
+            now_ms,
+        )?;
+        assert_eq!(json_receipt.format, AuditExportFormat::Json);
+        assert_eq!(json_receipt.entry_count, 1);
+        assert!(json_receipt.path.starts_with(tmp.path()));
+        let json_name = json_receipt
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        assert_eq!(
+            json_name,
+            "audit_alpha-guild_111111111111114821_20250101_000000.json"
+        );
+
+        let parsed: AuditExportEnvelope = serde_json::from_slice(&fs::read(&json_receipt.path)?)?;
+        assert_eq!(parsed.schema_version, AUDIT_EXPORT_SCHEMA_VERSION);
+        assert_eq!(parsed.exported_at, "2025-01-01T00:00:00Z");
+        assert_eq!(parsed.context_id, "ctx-alpha");
+        assert_eq!(parsed.guild_id.as_str(), guild_id);
+        assert_eq!(parsed.guild_name, "Alpha Guild");
+        assert_eq!(parsed.bot_app_id.as_str(), "900000000000000001");
+        assert_eq!(parsed.entries.len(), 1);
+
+        let csv_receipt = export_audit_log(
+            lease,
+            &vault,
+            snap.lease_epoch,
+            AuditExportFormat::Csv,
+            AuditExportFilters::default(),
+            std::slice::from_ref(&entry),
+            now_ms,
+        )?;
+        let csv_content = fs::read_to_string(&csv_receipt.path)?;
+        assert!(csv_content.contains("111111111111114821,Alpha Guild,"));
+        assert!(csv_content.contains("'+injected_reason"));
+
+        // Reject foreign-guild entry inside export payload.
+        let mut foreign_entry = entry.clone();
+        foreign_entry.guild_id = Snowflake::parse("999999999999999999")?;
+        let foreign_err = export_audit_log(
+            lease,
+            &vault,
+            snap.lease_epoch,
+            AuditExportFormat::Json,
+            AuditExportFilters::default(),
+            &[foreign_entry],
+            now_ms,
+        );
+        assert!(matches!(
+            foreign_err,
+            Err(AuditError::Firewall(FirewallViolation::ForeignGuild { .. }))
+        ));
+
+        // Reject stale lease epoch.
+        let stale_err = export_audit_log(
+            lease,
+            &vault,
+            snap.lease_epoch + 1,
+            AuditExportFormat::Json,
+            AuditExportFilters::default(),
+            std::slice::from_ref(&entry),
+            now_ms,
+        );
+        assert!(matches!(
+            stale_err,
+            Err(AuditError::Firewall(FirewallViolation::StaleEpoch { .. }))
+        ));
+
+        // Reject mismatched vault context_id.
+        let mut wrong_vault = vault.clone();
+        wrong_vault.context_id = "ctx-beta".to_string();
+        let ctx_err = export_audit_log(
+            lease,
+            &wrong_vault,
+            snap.lease_epoch,
+            AuditExportFormat::Json,
+            AuditExportFilters::default(),
+            &[entry],
+            now_ms,
+        );
+        assert!(matches!(
+            ctx_err,
+            Err(AuditError::Vault(VaultError::GuildMismatch { .. }))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn build_audit_export_path_rejects_relative_and_traversal_dirs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut vault = test_vault("111111111111114821")?;
+        vault.audit_export_dir = PathBuf::from("relative/audit");
+        assert!(build_audit_export_path(&vault, AuditExportFormat::Json, 1_735_689_600_000).is_err());
+
+        vault.audit_export_dir = PathBuf::from("C:\\exports\\..\\escape");
+        assert!(build_audit_export_path(&vault, AuditExportFormat::Csv, 1_735_689_600_000).is_err());
+        Ok(())
+    }
 }
